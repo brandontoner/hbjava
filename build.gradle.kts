@@ -21,6 +21,11 @@ application {
 }
 
 dependencies {
+    implementation("org.xerial:sqlite-jdbc:3.55.0.0")
+    // lz4-java moved to at.yawk.lz4 coordinates; org.lz4:lz4-java:1.8.1 publishes a POM
+    // but no jar, and both declare the same Gradle capability, which fails resolution.
+    implementation("at.yawk.lz4:lz4-java:1.16.0")
+
     testImplementation(platform("org.junit:junit-bom:6.0.0"))
     testImplementation("org.junit.jupiter:junit-jupiter")
     testRuntimeOnly("org.junit.platform:junit-platform-launcher")
@@ -28,4 +33,10 @@ dependencies {
 
 tasks.test {
     useJUnitPlatform()
+    // lz4-java uses JNI; JDK 27 warns about restricted native access without this flag.
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}
+
+tasks.named<JavaExec>("run") {
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
