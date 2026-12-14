@@ -1,7 +1,7 @@
 # RESUME — where this project stands
 
 Read this first when starting a new chat. Last updated: 2026-12-14 (whole-file dedup guard,
-lazy live cache, restart observability, MD5-fallback chunk recovery).
+lazy live cache, restart observability, MD5-fallback chunk recovery, no-rescan re-runs).
 
 ## What this is
 
@@ -22,9 +22,9 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 ## Status: Phase 1 core is DONE and green
 
 `./gradlew test` → 28/28 pass (15 `HyperBackupTest` + 1 `MainTest` + 12 `RestoreDeltasTest`).
-Committed through `10af86b` (whole-file dedup guard: skip any `ovf < 0` with per-file
-warnings and `skippedUnsupported` counts instead of aborting; file_pool RE findings documented
-in gap #3).
+Committed through `50c5b29` (re-runs trust existing output on size alone instead of re-hashing
+the tree — the dedup set is per-run memory; before that, `10af86b`: whole-file dedup guard,
+skip any `ovf < 0` with per-file warnings and `skippedUnsupported` counts instead of aborting).
 
 ## RestoreDeltas (delta-restore CLI)
 
