@@ -22,8 +22,9 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 ## Status: Phase 1 core is DONE and green
 
 `./gradlew test` → 28/28 pass (15 `HyperBackupTest` + 1 `MainTest` + 12 `RestoreDeltasTest`).
-Committed through `94861af` (lazy live cache + restart observability); the `ovf < 0`
-whole-file-dedup guard fix + regression test is uncommitted — commit when the user says so.
+Committed through `10af86b` (whole-file dedup guard: skip any `ovf < 0` with per-file
+warnings and `skippedUnsupported` counts instead of aborting; file_pool RE findings documented
+in gap #3).
 
 ## RestoreDeltas (delta-restore CLI)
 
