@@ -357,4 +357,48 @@ class RestoreDeltasTest {
         assertEquals(0, r2.totalExtracted(), "live-identical file should not be extracted");
         assertEquals(1, r2.totalSkippedLive(), "the new live copy should be recognised");
     }
+
+    @Test
+    void wholeFileDedupEntriesAreSkippedNotFatal(@TempDir Path tmp) throws Exception {
+        // Real archives contain whole-file dedup entries: version_list rows with a NEGATIVE
+        // off_virtual_file whose content lives whole in Pool/file_pool (brandon-nas_1.hbk has
+        // config.dss with off_virtual_file = -59 - not the documented -1 sentinel). hbjava cannot
+        // decode that blob yet, so the run must count + warn + continue instead of aborting: one
+        // undecodable app-config file must not stop a multi-million-file restore.
+        Path synth = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "ok.txt", List.of(b("DATA")),
+                        "cfg/config.dss", List.of(b("X"))))));
+        // Rewrite the row to a negative off_virtual_file, exactly like a real whole-file dedup
+        // entry. The guard must catch ANY negative value, not just -1.
+        Path db = synth.resolve("Config/@Share/db_staging/1.db");
+        try (java.sql.Connection c =
+                     java.sql.DriverManager.getConnection("jdbc:sqlite:" + db.toAbsolutePath())) {
+            c.prepareStatement("UPDATE version_list SET off_virtual_file = -59"
+                            + " WHERE file_name = 'config.dss'")
+                    .execute();
+        }
+        Path out = tmp.resolve("out");
+        java.io.PrintStream realErr = System.err;
+        java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+        RestoreDeltas.Result r;
+        try {
+            System.setErr(new java.io.PrintStream(errBuf, true));
+            r = RestoreDeltas.run(synth,
+                    new RestoreDeltas.Options(out, List.of(), null, null, false, false, true, false));
+        } finally {
+            System.setErr(realErr);
+        }
+        assertEquals(1, r.versions().get(0).skippedUnsupported(),
+                "negative off_virtual_file must count as unsupported, not crash the run");
+        assertEquals(1, r.versions().get(0).extracted(), "the chunked file still extracts");
+        assertEquals(1, r.totalSkippedUnsupported());
+        String warned = errBuf.toString(StandardCharsets.UTF_8);
+        assertTrue(warned.contains("cfg/config.dss"), "warning must name the skipped file: " + warned);
+        assertTrue(warned.contains("-59"), "warning must include the off_virtual_file value: " + warned);
+        Path tsDir = out.resolve(folder(T1));
+        assertEquals("DATA", Files.readString(tsDir.resolve("db_staging/ok.txt")));
+        assertFalse(Files.exists(tsDir.resolve("db_staging/cfg/config.dss")),
+                "the undecodable dedup entry must not produce a file");
+    }
 }

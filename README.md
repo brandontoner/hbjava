@@ -54,6 +54,10 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   even when the index-record CRC32 is bad — corruption confined to the CRC field (a torn write) is
   **recovered**, not failed, and the run ends with a `recovered N chunk(s)` note. Only chunks whose
   MD5 also fails are treated as corrupt.
+- Whole-file dedup entries (`off_virtual_file < 0` — content stored whole in `Pool/file_pool`)
+  are **not decodable yet**: each is warned about by name (with its `off_virtual_file` value),
+  counted, and reported as `unsupported-skipped` in the totals. The run continues — one
+  undecodable app-config file never stops a multi-million-file restore.
 - `--self-dedup` (default on): SHA-256 of extracted content suppresses repeats across
   timestamp folders. `--from N --to N` scopes the version range; `--dry-run` counts
   without writing; `--verbose` logs every decision; `--allow-incomplete` includes versions
@@ -64,7 +68,8 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   size counts as **already extracted** — checked before the live copy, since that is a cheap local
   stat and saves a round trip to a slow live drive — and still seeds self-dedup, so a resumed run
   produces the same tree as an uninterrupted one, instead of being re-decoded. A startup line and a
-  per-version summary — `candidates -> extracted / live-skip / selfdup-skip / already-exist` —
+  per-version summary — `candidates -> extracted / live-skip / selfdup-skip / already-exist`
+  (plus `UNSUPPORTED=n` / `CORRUPT-SKIP=n` when non-zero) —
   print as each version finishes, so a resumed run always says what it is doing, or why it is
   writing nothing.
 

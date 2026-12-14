@@ -180,6 +180,10 @@ public final class RestoreDeltas {
             return versions.stream().mapToInt(VersionStat::skippedCorrupt).sum();
         }
 
+        public int totalSkippedUnsupported() {
+            return versions.stream().mapToInt(VersionStat::skippedUnsupported).sum();
+        }
+
         public long totalBytes() {
             return versions.stream().mapToLong(VersionStat::bytes).sum();
         }
@@ -205,10 +209,16 @@ public final class RestoreDeltas {
             // Per-version summaries are printed as each version finishes (see processVersion),
             // so only the run total is repeated here.
             System.out.printf("total: %d version(s), %d extracted, %d live-skipped, %d selfdup-skipped, "
-                            + "%d already-existed, %d corrupt-skipped, %s%n",
+                            + "%d already-existed, %d corrupt-skipped, %d unsupported-skipped, %s%n",
                     r.versions().size(), r.totalExtracted(), r.totalSkippedLive(),
                     r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalSkippedCorrupt(),
+                    r.totalSkippedUnsupported(),
                     humanBytes(r.totalBytes()));
+            if (r.totalSkippedUnsupported() > 0) {
+                System.out.println("note: unsupported-skipped files are whole-file dedup entries"
+                        + " (negative off_virtual_file, Pool/file_pool) - hbjava cannot decode that"
+                        + " blob format yet; every warning above names the file that was skipped");
+            }
             if (r.recoveredChunks() > 0) {
                 System.out.printf("note: recovered %d chunk(s) despite bad bucket-index CRC32 "
                                 + "(MD5-verified; the archive has damaged index records, but the "
@@ -372,9 +382,10 @@ public final class RestoreDeltas {
     static String formatVersionStat(VersionStat s, double elapsedSec) {
         return String.format(
                 "v%-4d %s: %d candidate(s) -> %d extracted, %d live-skip, %d selfdup-skip, "
-                        + "%d already-exist%s%s (%.0fs)",
+                        + "%d already-exist%s%s%s (%.0fs)",
                 s.versionId(), s.folder(), s.candidates(), s.extracted(), s.skippedLive(),
                 s.skippedSelfDup(), s.skippedExisting(),
+                s.skippedUnsupported() > 0 ? ", UNSUPPORTED=" + s.skippedUnsupported() : "",
                 s.skippedCorrupt() > 0 ? ", CORRUPT-SKIP=" + s.skippedCorrupt() : "",
                 s.bytes() > 0 ? ", " + humanBytes(s.bytes()) : "",
                 elapsedSec);
@@ -395,10 +406,18 @@ public final class RestoreDeltas {
                                     Set<String> extractedHashes, VersionAgg agg, int versionId,
                                     LiveCache live) throws IOException {
         Long ovf = e.virtualFileOffset();
-        if (ovf == null || ovf == -1) {
+        if (ovf == null || ovf < 0) {
+            // Whole-file dedup entry: a negative off_virtual_file means the file's content lives
+            // whole in Pool/file_pool instead of as chunks. The reference implementation documents
+            // -1 as the sentinel, but real archives use other negatives (brandon-nas_1.hbk's
+            // config.dss has -59), so guard on < 0, not == -1. hbjava cannot decode the file_pool
+            // blob yet (its payload is neither plain XZ, LZ4, nor raw - see RESUME.md), so count
+            // and warn instead of aborting: one undecodable app-config file must not stop a
+            // multi-million-file restore. The per-version and total summaries report the count.
             agg.skippedUnsupported++;
-            System.err.printf("warning: %s/%s has no chunk list (whole-file dedup, unsupported)%n",
-                    e.share(), e.path());
+            System.err.printf("warning: %s/%s: whole-file dedup entry (off_virtual_file=%d,"
+                            + " Pool/file_pool) - unsupported, skipping%n",
+                    e.share(), e.path(), ovf);
             return;
         }
         String archivePath = e.share() + "/" + e.path();

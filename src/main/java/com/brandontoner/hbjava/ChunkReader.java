@@ -100,7 +100,11 @@ final class ChunkReader implements Closeable {
             return; // nothing to do, even for whole-file-dedup sentinels
         }
         if (ovf < 0) {
-            throw new HbkException("whole-file dedup entry (Pool/file_pool) - not supported");
+            // Negative off_virtual_file = whole-file dedup entry stored in Pool/file_pool, which
+            // hbjava cannot decode yet. RestoreDeltas guards for this before calling extract();
+            // this is the backstop for other callers, and names the offending value.
+            throw new HbkException("whole-file dedup entry (Pool/file_pool, off_virtual_file="
+                    + ovf + ") - not supported");
         }
         byte[] ptr = virtualFile.read(ovf, 8);
         if (ptr.length < 8) {

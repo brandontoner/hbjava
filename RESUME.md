@@ -1,7 +1,7 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-14 (CRC-field recovery, live
-snapshot trust rule, and delta-restore speed work).
+Read this first when starting a new chat. Last updated: 2026-12-14 (whole-file dedup guard,
+lazy live cache, restart observability, MD5-fallback chunk recovery).
 
 ## What this is
 
@@ -21,9 +21,9 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 24/24 pass (15 `HyperBackupTest` + 1 `MainTest` + 8 `RestoreDeltasTest`).
-Committed through `8de07f1` (Phase 1 library); RestoreDeltas + recovery work is uncommitted —
-commit when the user says so.
+`./gradlew test` → 28/28 pass (15 `HyperBackupTest` + 1 `MainTest` + 12 `RestoreDeltasTest`).
+Committed through `94861af` (lazy live cache + restart observability); the `ovf < 0`
+whole-file-dedup guard fix + regression test is uncommitted — commit when the user says so.
 
 ## RestoreDeltas (delta-restore CLI)
 
@@ -41,11 +41,14 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   ~78k on mtime, so including `ovf` flags ~40% of the tree every version. Directories are never
   extracted (created on demand).
 - **Live dedup**: `--live PREFIX=DIR` maps archive path prefixes to live folders (longest
-  prefix wins). Each mapped dir is snapshotted once (parallel per-file size+mtime, sidecars
-  pruned); a candidate matching its live copy on `(size, mtime)` is skipped without reading a
-  byte (rsync quick-check semantics), and same-size-but-different-mtime is settled by a streaming
-  byte scan (`ComparatorStream`) stopping at the first mismatch. `--exact-live` scans every
-  same-size candidate. Then SHA-256 self-dedup of extracted content across timestamp folders.
+  prefix wins). The live tree is **not** walked up front: `LiveCache` stats each candidate's live
+  counterpart (size + mtime) on first need and memoizes it for the run (absent results included),
+  so a slow SMB drive is only touched for paths that actually come up (~78.5k candidates/version
+  instead of ~1.7M stat calls). A candidate matching its live copy on `(size, mtime)` is skipped
+  without reading a byte (rsync quick-check semantics), and same-size-but-different-mtime is
+  settled by a streaming byte scan (`ComparatorStream`) stopping at the first mismatch.
+  `--exact-live` scans every same-size candidate. Then SHA-256 self-dedup of extracted content
+  across timestamp folders.
 - **Atomic writes**: extract to `<out>/.staging/<name>.part`, commit with
   `Files.move(REPLACE_EXISTING)` only after the hash is known; timestamp folders are created
   at first commit, so fully-deduped versions leave no empty dirs. Proven in the field: a
@@ -53,8 +56,11 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
 - **Version pinning**: uses the new `HyperBackup.entries(share, versionId)` overload (reads a
   specific version's DB without mutating the selected-version state).
 - Known behaviour: versions with status != `Complete` are skipped (warning) unless
-  `--allow-incomplete`; `Pool/file_pool` whole-file dedup entries (`ovf < 0`) are counted in
-  `skippedUnsupported`; `@eaDir`/`*@SynoEAStream`/`*@SynoResource` sidecars pruned via `Fs.isSidecar`.
+  `--allow-incomplete`; whole-file dedup entries (`ovf < 0`, content lives in `Pool/file_pool`)
+  are counted in `skippedUnsupported`, warned per file (naming share/path + the `ovf` value), and
+  reported in the per-version (`UNSUPPORTED=n`) and total (`unsupported-skipped`) summaries — the
+  run continues rather than aborting (see gap #3 for why decoding isn't possible yet);
+  `@eaDir`/`*@SynoEAStream`/`*@SynoResource` sidecars pruned via `Fs.isSidecar`.
 
 ## Real-archive facts (brandon-nas_1.hbk, E:\brandontoner-backup\)
 
@@ -85,6 +91,11 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   version + file) or logs and continues. A CRC-bad record with a *garbage* prefix is rejected by a
   bounds guard (`off + clen` must fit the bucket file, `ulen` ≤ 256 MiB) before any allocation, so
   recovery can't be talked into an OOM. Regression: `HyperBackupTest`.
+- **Whole-file dedup exists in this archive (2026-12-14):** `@AppConfig/config.dss` (39,576 B,
+  v677+) has `off_virtual_file = -59` — NOT the documented `-1` sentinel. `Pool/file_pool/` holds
+  46 blobs + `file_pool_map.db` (46 rows). `docker` (4 rows) and `homes` (1,722,160 rows at v692)
+  have zero negative-ovf rows: user data is entirely chunked, so skipping file_pool entries loses
+  only Synology app config, never user files.
 
 ### Public API (`com.brandontoner.hbjava`)
 
@@ -139,8 +150,27 @@ missing-archive errors, `parseMoment` intervals.
 2. **Real-archive verification.** Everything is tested against synthetic archives only. When the
    user has a real `.hbk` (or points at one), run `Main --list` / `--extract` against it and
    compare with `hbkit`'s output. hbkit's own `test_real_archive_*` tests are skipped locally.
-3. **`Pool/file_pool` whole-file dedup** — raises/throws "not supported" (same as hbkit).
-   Format is tagged [?] in FORMAT.md; needs an archive that uses it to reverse.
+3. **`Pool/file_pool` whole-file dedup** — RestoreDeltas now skips these with a per-file warning +
+   `skippedUnsupported` count (the run no longer aborts); `ChunkReader.extract` still throws as a
+   backstop, now naming the `ovf` value. The format remains undecoded. Real-archive reverse
+   engineering (probes 11–19, 2026-12-14) found: blobs are `<id>.file.<gen>` files named by
+   `file_pool_map.db` ids (46 rows, refcounts 1–37; `off_virtual_file = -N` ↔ map id N;
+   `file_id.counter` is a BE u64 = 60). Each blob: magic `e2 35 ab c8` (LE `0xC8AB35E2` — appears
+   in no other HB structure), ~0x138 mostly-zero bytes, per-file fields at 0x13C/0x144/0x148,
+   then at 0x14C a `f0 ff ff ff` marker (the same marker starts the unclassified high-entropy
+   region after bucket 210517's torn tail — possibly the same construct) + variable `ff` padding,
+   an XZ magic (`fd 37 7a 58 5a 00`) at a variable offset (~366–411), then a header region
+   **identical across all 46 blobs** except a 6-byte per-file field, then a high-entropy payload,
+   then a size-class-dependent 8-byte group + a constant 12-byte tail (`b1 c4 67 fb 02 00 00 00
+   00 04 59 5a`). The XZ magic is a decoy: the stream header after it is invalid (check byte
+   `e6`), the payload is not plain XZ/LZ4/raw, and the original size (39,576) appears nowhere in
+   the blob. The constant-across-all-blobs header suggests a fixed, possibly encrypted/obfuscated
+   container; the most complete public RE (woutervanranst/synology-hyperbackup-reverse-engineering,
+   locally cached at `%LOCALAPPDATA%\hermes\cache\web\github.com-e69f4bdfa2.md`) also only
+   "partially decoded" this format and could not restore its own config.dss sample. Impact is
+   small: only Synology app-config files (`@AppConfig/config.dss`, 1 of 2 rows; `docker` and
+   `homes` have zero negative-ovf rows — user data is entirely chunked). Decoding would need the
+   container key (likely embedded in the HB binary) — parked unless the user wants to pursue it.
 4. **`complete_list.db`** — hbkit ignores it for reads (status comes from `version_info.db`);
    the port does too. Only needed if we later want per-version completeness checks.
 5. **`on_bytes` callback** — hbkit's `extract` supports a progress callback; the port writes
@@ -202,6 +232,14 @@ missing-archive errors, `parseMoment` intervals.
 - **Git Bash on Windows**: run Gradle as `./gradlew.bat` with
   `export JAVA_HOME="C:\Users\brand\.jdks\openjdk-27.0.1.1"`; `java`/`gradle` are not on PATH.
   Native tools need `C:/...`-style paths, not `/c/...`.
+- **`off_virtual_file = -1` is NOT the only whole-file-dedup sentinel.** hbkit/FORMAT.md document
+  `-1`, but the real archive's `config.dss` has `-59` (↔ `file_pool_map` id 59). Guard on
+  `ovf < 0`, never `== -1`: the old guard let `-59` through to `ChunkReader`, whose throw aborted
+  the whole restore mid-run with no file attribution. Regression:
+  `RestoreDeltasTest.wholeFileDedupEntriesAreSkippedNotFatal`.
+- **Probe output gets pruned by the harness** — long-running Python probes on `E:\` (slow) must
+  redirect to a file (`python3 probeN.py > out.txt`) and grep it, or print incrementally with
+  `flush=True`; several rounds of results were lost to truncation/timeout before that lesson stuck.
 
 ## Format quick reference
 
