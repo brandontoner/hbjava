@@ -300,11 +300,13 @@ class RestoreDeltasTest {
     }
 
     @Test
-    void restartPreservesSelfDedup(@TempDir Path tmp) throws Exception {
-        // keep.txt is byte-identical in both versions, chg.txt changes. First run: v1 extracts
-        // both, v2 extracts chg.txt and self-dedups keep.txt (so it is NOT in v2's folder).
-        // A restart must keep that dedup: seeding the hash index from files already on disk means
-        // v2's keep.txt is still skipped, not written into v2's folder.
+    void restartTrustsExistingOutputWithoutRescanning(@TempDir Path tmp) throws Exception {
+        // Re-runs must NOT re-read already-extracted files to rebuild the self-dedup hash set
+        // (that rescan read the whole output tree and dominated re-run time). Existing files are
+        // trusted on size alone; the accepted cost is that content identical to something an
+        // earlier run already extracted is written again under the new version's folder - a
+        // duplicate copy, never a wrong or missing file. keep.txt is byte-identical in both
+        // versions; chg.txt changes.
         Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
                 v(T1, "Complete", Map.of(
                         "keep.txt", List.of(b("SAME")),
@@ -322,14 +324,22 @@ class RestoreDeltasTest {
         assertFalse(Files.exists(out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
                 "keep.txt must not be in v2's folder after the first run");
 
+        // Restart: everything already on disk is skipped by stat alone (no re-hash, no re-decode),
+        // and v2's deduped keep.txt is re-extracted as a duplicate copy instead of being deduped
+        // against a rescanned hash set.
         RestoreDeltas.Result r2 = RestoreDeltas.run(archive, opts);
-        assertEquals(0, r2.totalExtracted(), "restart should write nothing new");
-        assertFalse(Files.exists(out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
-                "restart must not re-introduce keep.txt into v2's folder");
-        assertEquals(1, r2.versions().get(1).skippedSelfDup(),
-                "v2 keep.txt should still be self-deduped on restart");
+        assertEquals(1, r2.totalExtracted(),
+                "only the previously-deduped keep.txt is re-extracted; existing files are trusted");
         assertEquals(1, r2.versions().get(1).skippedExisting(),
                 "v2 chg.txt should be recognised as already extracted");
+        assertEquals(0, r2.versions().get(1).skippedSelfDup(),
+                "no rescan means no cross-run dedup - keep.txt is written again");
+        assertEquals("SAME", Files.readString(
+                        out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
+                "the re-extracted copy must still be byte-correct");
+        assertEquals("SAME", Files.readString(
+                        out.resolve(folder(T1)).resolve("db_staging/keep.txt")),
+                "the earlier run's copy must be untouched");
     }
 
     @Test

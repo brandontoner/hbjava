@@ -59,15 +59,18 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   counted, and reported as `unsupported-skipped` in the totals. The run continues — one
   undecodable app-config file never stops a multi-million-file restore.
 - `--self-dedup` (default on): SHA-256 of extracted content suppresses repeats across
-  timestamp folders. `--from N --to N` scopes the version range; `--dry-run` counts
-  without writing; `--verbose` logs every decision; `--allow-incomplete` includes versions
-  whose status isn't "Complete".
+  timestamp folders — **within a single run**. The hash set is per-run memory; it is never rebuilt
+  by re-reading the output tree on a re-run (see the restart note below). `--from N --to N` scopes
+  the version range; `--dry-run` counts without writing; `--verbose` logs every decision;
+  `--allow-incomplete` includes versions whose status isn't "Complete".
 - Writes go to a `.staging/` file first and are moved into place atomically, so an
   interrupted run never leaves half-written files.
 - Restarts are idempotent and never silent: a file already in `<out>/<timestamp>/` at the same
   size counts as **already extracted** — checked before the live copy, since that is a cheap local
-  stat and saves a round trip to a slow live drive — and still seeds self-dedup, so a resumed run
-  produces the same tree as an uninterrupted one, instead of being re-decoded. A startup line and a
+  stat — and is trusted **without being re-read**: a re-run costs stats, not a full re-hash or
+  re-decode of the output tree. The trade-off: content identical to something an earlier run
+  already extracted may be written again under the new version's folder — a duplicate copy, never
+  a wrong or missing file. A startup line and a
   per-version summary — `candidates -> extracted / live-skip / selfdup-skip / already-exist`
   (plus `UNSUPPORTED=n` / `CORRUPT-SKIP=n` when non-zero) —
   print as each version finishes, so a resumed run always says what it is doing, or why it is

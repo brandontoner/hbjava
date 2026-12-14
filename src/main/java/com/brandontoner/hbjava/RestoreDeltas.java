@@ -38,8 +38,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * size AND mtime match the backup's, it is skipped without reading any bytes (rsync quick-check
  * semantics); otherwise - or with {@code --exact-live} - a parallel byte scan stops at the first
  * mismatch. A size mismatch alone is conclusive, so those files are extracted without a scan.
- * With self-dedup on (the default), a candidate whose content was already extracted at an
- * earlier version is skipped too, so every distinct file lands in exactly one timestamp folder.
+ * With self-dedup on (the default), a candidate whose content was already extracted earlier
+ * in this run is skipped too, so every distinct file lands in exactly one timestamp folder.
+ * The dedup memory is per-run: files a previous run already extracted are trusted on size
+ * alone and never re-read, so a re-run costs stats, not a full re-hash of the output tree
+ * (the trade-off: content identical to an earlier run's output may be written again - a
+ * duplicate copy, never a wrong or missing file).
  *
  * <p>Output layout: {@code <out>/<timestamp>/<share>/<path>}, where {@code <timestamp>} is the
  * version time as {@code yyyy-MM-dd_HH-mm-ss} in the local zone ({@code version-<id>} when the
@@ -267,7 +271,7 @@ public final class RestoreDeltas {
                     "restore: %d version(s) from %s -> %s | %d live mapping(s), self-dedup %s, "
                             + "on-corrupt %s%s",
                     vs.size(), archive, opts.out(), opts.liveMaps().size(),
-                    opts.selfDedup() ? "on" : "off", opts.onCorrupt(),
+                    opts.selfDedup() ? "on (within this run)" : "off", opts.onCorrupt(),
                     opts.dryRun() ? ", DRY RUN" : ""));
             // Seed the per-share "previous version" maps from the last version before --from,
             // so the first processed version diffs against its real predecessor.
@@ -428,23 +432,19 @@ public final class RestoreDeltas {
         // the same size IS this version's output, so skip it (and say so) instead of silently
         // decoding and re-writing it. A size mismatch means the existing file is stale, so fall
         // through.
+        //
+        // Trust the existing file on size alone (the same policy live copies get) and do NOT
+        // re-read it to rebuild the self-dedup hash set: that rescan read every byte already
+        // extracted on each re-run and dominated re-run time. The hash set is per-run memory;
+        // the only thing a restart loses is cross-run dedup - content identical to something an
+        // earlier run already extracted may be written again under this version's folder. That
+        // is a duplicate copy, never a wrong or missing file (the set can only shrink, so it can
+        // only cause more writes, never a false skip), so it is the safe direction to fail in.
+        // (If duplicates ever matter, the fix is a persisted hash manifest, not a rescan.)
         if (Files.isRegularFile(target)) {
             try {
                 if (Files.size(target) == e.size()) {
                     agg.skippedExisting++;
-                    // Seed self-dedup from the file already on disk so a restarted run dedups
-                    // exactly like an uninterrupted one: a later version with identical content
-                    // still gets skipped instead of being written into this version's folder.
-                    // Hashing the existing file is a plain read - cheaper than the decode+write
-                    // it prevents, and safe: a corrupt seed only ever costs a re-extract, never
-                    // a wrong skip.
-                    if (opts.selfDedup()) {
-                        try {
-                            extractedHashes.add(HexFormat.of().formatHex(sha256OfFile(target)));
-                        } catch (IOException hashFail) {
-                            // unreadable seed: worst case a later identical file is re-extracted
-                        }
-                    }
                     if (opts.verbose()) {
                         System.out.println("skip (already extracted): " + archivePath);
                     }
@@ -527,24 +527,6 @@ public final class RestoreDeltas {
         if (opts.verbose()) {
             System.out.printf("extracted: %s (%s)%n", archivePath, humanBytes(e.size()));
         }
-    }
-
-    /** SHA-256 of a file's full contents, read in 64 KiB chunks. */
-    private static byte[] sha256OfFile(Path file) throws IOException {
-        MessageDigest md;
-        try {
-            md = MessageDigest.getInstance("SHA-256");
-        } catch (NoSuchAlgorithmException e) {
-            throw new IllegalStateException("SHA-256 unavailable", e);
-        }
-        byte[] buf = new byte[64 * 1024];
-        try (InputStream in = Files.newInputStream(file)) {
-            int got;
-            while ((got = in.read(buf)) > 0) {
-                md.update(buf, 0, got);
-            }
-        }
-        return md.digest();
     }
 
     /**

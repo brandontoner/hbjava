@@ -49,7 +49,8 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   without reading a byte (rsync quick-check semantics), and same-size-but-different-mtime is
   settled by a streaming byte scan (`ComparatorStream`) stopping at the first mismatch.
   `--exact-live` scans every same-size candidate. Then SHA-256 self-dedup of extracted content
-  across timestamp folders.
+  across timestamp folders — within the run only; the dedup set is per-run memory, and re-runs
+  trust existing output on size alone instead of re-hashing the tree (see pitfalls).
 - **Atomic writes**: extract to `<out>/.staging/<name>.part`, commit with
   `Files.move(REPLACE_EXISTING)` only after the hash is known; timestamp folders are created
   at first commit, so fully-deduped versions leave no empty dirs. Proven in the field: a
@@ -241,6 +242,15 @@ missing-archive errors, `parseMoment` intervals.
 - **Probe output gets pruned by the harness** — long-running Python probes on `E:\` (slow) must
   redirect to a file (`python3 probeN.py > out.txt`) and grep it, or print incrementally with
   `flush=True`; several rounds of results were lost to truncation/timeout before that lesson stuck.
+- **Don't re-seed self-dedup by re-reading the output tree.** Re-running the restore used to hash
+  every already-extracted file (to rebuild the SHA-256 dedup set so a restart dedups like an
+  uninterrupted run); that full re-read of the output dominated re-run time (user-reported,
+  2026-12-14). Removed: existing output is trusted on size alone (same policy as live copies),
+  the dedup set is per-run memory. The only consequence is benign — content identical to an
+  earlier run's output may be written again under a new version's folder (duplicate copy, never a
+  wrong/missing file; the set can only shrink, so it can never cause a false skip). If duplicates
+  ever matter, persist a hash manifest (append on commit, stat-verify on load) — do NOT resurrect
+  the rescan. Regression: `RestoreDeltasTest.restartTrustsExistingOutputWithoutRescanning`.
 
 ## Format quick reference
 
