@@ -218,7 +218,7 @@ class RestoreDeltasTest {
         Files.write(lx, b("DIFF")); // same size as the backup file, different content
         Files.setLastModifiedTime(lx, FileTime.from(Instant.ofEpochSecond(T1)));
 
-        // Default: size+mtime match the snapshot -> trusted, no byte scan, not extracted
+        // Default: size+mtime match the live copy -> trusted, no byte scan, not extracted
         Path outTrust = tmp.resolve("out-trust");
         RestoreDeltas.Result rt = RestoreDeltas.run(archive, new RestoreDeltas.Options(
                 outTrust, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
@@ -255,5 +255,106 @@ class RestoreDeltasTest {
                 outAll, List.of(), null, null, false, true, true, false));
         assertEquals("B", Files.readString(
                 outAll.resolve(folder(T2)).resolve("db_staging/x.txt")));
+    }
+
+    @Test
+    void restartSkipsFilesAlreadyInOutput(@TempDir Path tmp) throws Exception {
+        // A restarted run must be idempotent AND say why it writes nothing: files a previous run
+        // already committed (same path, same size) are counted as "already extracted" instead of
+        // being silently decoded and re-written.
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("x.txt", List.of(b("ONE")))),
+                v(T2, "Complete", Map.of("x.txt", List.of(b("TWO"))))));
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options opts = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false);
+
+        RestoreDeltas.Result r1 = RestoreDeltas.run(archive, opts);
+        assertEquals("ONE", Files.readString(out.resolve(folder(T1)).resolve("db_staging/x.txt")));
+        assertEquals("TWO", Files.readString(out.resolve(folder(T2)).resolve("db_staging/x.txt")));
+        assertEquals(2, r1.totalExtracted());
+        assertEquals(0, r1.totalSkippedExisting());
+
+        // restart into the SAME output dir: both files are already there, and the run must SAY so
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        java.io.PrintStream original = System.out;
+        RestoreDeltas.Result r2;
+        System.setOut(new java.io.PrintStream(buf, true));
+        try {
+            r2 = RestoreDeltas.run(archive, opts);
+        } finally {
+            System.setOut(original);
+        }
+        String logged = buf.toString();
+        assertEquals(0, r2.totalExtracted(), "nothing should be re-extracted on restart");
+        assertEquals(2, r2.totalSkippedExisting(),
+                "both files should be recognised as already extracted");
+        assertEquals("ONE", Files.readString(out.resolve(folder(T1)).resolve("db_staging/x.txt")));
+        assertEquals("TWO", Files.readString(out.resolve(folder(T2)).resolve("db_staging/x.txt")));
+        // ... and the log explains it, so a restarted run is never silent about doing nothing
+        assertTrue(logged.contains("restore:"), "startup line should be logged");
+        assertTrue(logged.contains("already-exist"),
+                "per-version summary should report already-exist skips");
+        assertTrue(logged.contains("0 extracted"),
+                "per-version summary should show nothing was extracted");
+    }
+
+    @Test
+    void restartPreservesSelfDedup(@TempDir Path tmp) throws Exception {
+        // keep.txt is byte-identical in both versions, chg.txt changes. First run: v1 extracts
+        // both, v2 extracts chg.txt and self-dedups keep.txt (so it is NOT in v2's folder).
+        // A restart must keep that dedup: seeding the hash index from files already on disk means
+        // v2's keep.txt is still skipped, not written into v2's folder.
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "keep.txt", List.of(b("SAME")),
+                        "chg.txt", List.of(b("V1")))),
+                v(T2, "Complete", Map.of(
+                        "keep.txt", List.of(b("SAME")),
+                        "chg.txt", List.of(b("V2"))))));
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options opts = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false);
+
+        RestoreDeltas.Result r1 = RestoreDeltas.run(archive, opts);
+        assertEquals(3, r1.totalExtracted(), "v1 extracts 2, v2 extracts chg.txt only");
+        assertEquals(1, r1.versions().get(1).skippedSelfDup(), "v2 keep.txt should self-dedup");
+        assertFalse(Files.exists(out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
+                "keep.txt must not be in v2's folder after the first run");
+
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, opts);
+        assertEquals(0, r2.totalExtracted(), "restart should write nothing new");
+        assertFalse(Files.exists(out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
+                "restart must not re-introduce keep.txt into v2's folder");
+        assertEquals(1, r2.versions().get(1).skippedSelfDup(),
+                "v2 keep.txt should still be self-deduped on restart");
+        assertEquals(1, r2.versions().get(1).skippedExisting(),
+                "v2 chg.txt should be recognised as already extracted");
+    }
+
+    @Test
+    void liveChecksAreLazyAndPerRun(@TempDir Path tmp) throws Exception {
+        // No up-front walk of the live tree: each live counterpart is stat'd when a candidate
+        // first needs it, and the cache lives for one run - a fresh run re-stats, so a live copy
+        // that appears AFTER the first run must be recognised by the next one.
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live);
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("x.txt", List.of(b("DATA"))))));
+
+        // first run: no live copy yet -> extracted
+        RestoreDeltas.Result r1 = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out1"), List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+        assertEquals(1, r1.totalExtracted());
+        assertEquals(0, r1.totalSkippedLive());
+
+        // live copy appears (same bytes) after the fact; a fresh run must see it and skip
+        Files.write(live.resolve("x.txt"), b("DATA"));
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out2"), List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+        assertEquals(0, r2.totalExtracted(), "live-identical file should not be extracted");
+        assertEquals(1, r2.totalSkippedLive(), "the new live copy should be recognised");
     }
 }

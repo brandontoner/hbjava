@@ -38,11 +38,13 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
 ```
 
 - `--live PREFIX=DIR` (repeatable): maps an archive path prefix to its live counterpart
-  (`homes/brandon=Z:\` means archive `homes/brandon/x` ↔ `Z:\x`). Each mapped live dir is
-  snapshotted once (size + mtime per file, sidecars pruned). A candidate whose live copy matches
-  on **size and mtime** is skipped without reading a byte (rsync quick-check semantics); when the
-  size matches but the mtime differs, a streaming byte scan settles it, stopping at the first
-  mismatch. `--exact-live` skips the trust rule and byte-scans every same-size candidate.
+  (`homes/brandon=Z:\` means archive `homes/brandon/x` ↔ `Z:\x`). The live tree is **not** walked
+  up front: each candidate's live counterpart is stat'd (size + mtime) the first time it is needed
+  and memoized for the rest of the run, so a slow live drive is only touched for paths that
+  actually come up. A candidate whose live copy matches on **size and mtime** is skipped without
+  reading a byte (rsync quick-check semantics); when the size matches but the mtime differs, a
+  streaming byte scan settles it, stopping at the first mismatch. `--exact-live` skips the trust
+  rule and byte-scans every same-size candidate.
 - Changed-since-previous is decided from `(size, mtime)` only. Hyper Backup rewrites chunk-list
   offsets (`off_virtual_file`) and ctimes for untouched files whenever it regenerates the metadata
   index — on a real archive that flags ~40% of the tree every version — so those are excluded.
@@ -58,6 +60,13 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   whose status isn't "Complete".
 - Writes go to a `.staging/` file first and are moved into place atomically, so an
   interrupted run never leaves half-written files.
+- Restarts are idempotent and never silent: a file already in `<out>/<timestamp>/` at the same
+  size counts as **already extracted** — checked before the live copy, since that is a cheap local
+  stat and saves a round trip to a slow live drive — and still seeds self-dedup, so a resumed run
+  produces the same tree as an uninterrupted one, instead of being re-decoded. A startup line and a
+  per-version summary — `candidates -> extracted / live-skip / selfdup-skip / already-exist` —
+  print as each version finishes, so a resumed run always says what it is doing, or why it is
+  writing nothing.
 
 ## Building
 

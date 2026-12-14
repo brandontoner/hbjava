@@ -4,10 +4,8 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
-import java.nio.file.FileVisitResult;
 import java.nio.file.Files;
 import java.nio.file.Path;
-import java.nio.file.SimpleFileVisitor;
 import java.nio.file.StandardCopyOption;
 import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
@@ -24,6 +22,7 @@ import java.util.List;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicLong;
 
 /**
  * Delta restore: extract, per backup version, only the files that changed since the previous
@@ -34,7 +33,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * size or mtime differs. (Hyper Backup rewrites chunk-list offsets and ctimes for untouched
  * files whenever it regenerates the metadata index, so those fields are deliberately NOT part
  * of the change test - on a real archive they flag ~40% of the tree every version.) Each
- * candidate is then checked against a one-time snapshot of the live copy: when the live file's
+ * candidate is then checked against the live copy - stat'd lazily the first time a candidate
+ * needs it, then memoized (no up-front walk of the live tree): when the live file's
  * size AND mtime match the backup's, it is skipped without reading any bytes (rsync quick-check
  * semantics); otherwise - or with {@code --exact-live} - a parallel byte scan stops at the first
  * mismatch. A size mismatch alone is conclusive, so those files are extracted without a scan.
@@ -52,8 +52,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * usage: restore-deltas --out DIR &lt;archive.hbk&gt; [options]
  *   --out DIR              required; output root
  *   --live PREFIX=DIR      repeatable; archive paths under PREFIX (e.g. {@code homes/brandon})
- *                          are compared against a snapshot of DIR; files outside every prefix
- *                          are never live-deduped
+ *                          are compared against DIR (stat'd lazily, then memoized); files outside
+ *                          every prefix are never live-deduped
  *   --from N, --to N       inclusive version-id range (default: every version)
  *   --dry-run              count what would be extracted, write nothing
  *   --allow-incomplete     also process versions whose status is not "Complete"
@@ -92,9 +92,8 @@ public final class RestoreDeltas {
         }
     }
 
-    /** Live-copy state for one archive path, from the snapshot walk: size + mtime (seconds). */
-    public record LiveState(long size, long mtimeSec) {
-    }
+    /** Live-copy state for one archive path: size + mtime (seconds), from a stat of the live copy. */
+    public record LiveState(long size, long mtimeSec) { }
 
     /** What to do when the archive's own checksums disagree with the data. */
     public enum CorruptPolicy {
@@ -147,6 +146,7 @@ public final class RestoreDeltas {
             int extracted,
             int skippedLive,
             int skippedSelfDup,
+            int skippedExisting,
             int skippedUnsupported,
             int skippedCorrupt,
             long bytes) {
@@ -170,6 +170,10 @@ public final class RestoreDeltas {
 
         public int totalSkippedSelfDup() {
             return versions.stream().mapToInt(VersionStat::skippedSelfDup).sum();
+        }
+
+        public int totalSkippedExisting() {
+            return versions.stream().mapToInt(VersionStat::skippedExisting).sum();
         }
 
         public int totalSkippedCorrupt() {
@@ -198,17 +202,13 @@ public final class RestoreDeltas {
         }
         try {
             Result r = run(archive, opts);
-            for (VersionStat s : r.versions()) {
-                System.out.printf("v%-4d %s  candidates=%d extracted=%d live-skip=%d selfdup-skip=%d%s%s%n",
-                        s.versionId(), s.folder(), s.candidates(), s.extracted(),
-                        s.skippedLive(), s.skippedSelfDup(),
-                        s.skippedCorrupt() > 0 ? "  CORRUPT-SKIP=" + s.skippedCorrupt() : "",
-                        s.bytes() > 0 ? "  " + humanBytes(s.bytes()) : "");
-            }
-            System.out.printf("total: %d versions, %d extracted, %d live-skipped, %d selfdup-skipped, "
-                            + "%d corrupt-skipped, %s%n",
+            // Per-version summaries are printed as each version finishes (see processVersion),
+            // so only the run total is repeated here.
+            System.out.printf("total: %d version(s), %d extracted, %d live-skipped, %d selfdup-skipped, "
+                            + "%d already-existed, %d corrupt-skipped, %s%n",
                     r.versions().size(), r.totalExtracted(), r.totalSkippedLive(),
-                    r.totalSkippedSelfDup(), r.totalSkippedCorrupt(), humanBytes(r.totalBytes()));
+                    r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalSkippedCorrupt(),
+                    humanBytes(r.totalBytes()));
             if (r.recoveredChunks() > 0) {
                 System.out.printf("note: recovered %d chunk(s) despite bad bucket-index CRC32 "
                                 + "(MD5-verified; the archive has damaged index records, but the "
@@ -235,12 +235,12 @@ public final class RestoreDeltas {
                 throw new HbkException("live dir does not exist: " + m.liveDir());
             }
         }
-        Map<String, LiveState> snapshot = opts.liveMaps().isEmpty()
-                ? Map.of()
-                : snapshotLive(opts.liveMaps());
+        LiveCache live = new LiveCache(opts.liveMaps());
         if (!opts.liveMaps().isEmpty()) {
-            progress(String.format("live snapshot: %d files from %d mapping(s)",
-                    snapshot.size(), opts.liveMaps().size()));
+            progress(String.format(
+                    "live checks: lazy - each mapped live path stat'd on first need, then memoized"
+                            + " (%d mapping(s))",
+                    opts.liveMaps().size()));
         }
         List<VersionStat> stats = new ArrayList<>();
         Set<String> extractedHashes = new HashSet<>();
@@ -253,6 +253,12 @@ public final class RestoreDeltas {
                 int c = Long.compare(ta, tb);
                 return c != 0 ? c : Integer.compare(a.id(), b.id());
             });
+            progress(String.format(
+                    "restore: %d version(s) from %s -> %s | %d live mapping(s), self-dedup %s, "
+                            + "on-corrupt %s%s",
+                    vs.size(), archive, opts.out(), opts.liveMaps().size(),
+                    opts.selfDedup() ? "on" : "off", opts.onCorrupt(),
+                    opts.dryRun() ? ", DRY RUN" : ""));
             // Seed the per-share "previous version" maps from the last version before --from,
             // so the first processed version diffs against its real predecessor.
             int seedId = -1;
@@ -289,7 +295,7 @@ public final class RestoreDeltas {
                 }
                 String folder = uniqueFolder(v, usedFolders);
                 stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        snapshot));
+                        live));
             }
             recovered = hb.recoveredChunks();
         }
@@ -299,6 +305,10 @@ public final class RestoreDeltas {
         } catch (IOException ignored) {
             // non-empty staging dir means the run was interrupted; leave it for inspection
         }
+        if (!opts.liveMaps().isEmpty()) {
+            progress(String.format("live checks: %d distinct live path(s) stat'd, rest cache hits",
+                    live.statCount()));
+        }
         return new Result(stats, recovered);
     }
 
@@ -306,7 +316,7 @@ public final class RestoreDeltas {
                                               Options opts, Set<String> extractedHashes,
                                               Map<String, Map<String, ArchiveEntry>> prevByShare,
                                               List<String> shares,
-                                              Map<String, LiveState> snapshot) throws IOException {
+                                              LiveCache live) throws IOException {
         Path tsDir = opts.out().resolve(folder);
         VersionAgg agg = new VersionAgg();
         long versionStart = System.nanoTime();
@@ -331,7 +341,7 @@ public final class RestoreDeltas {
                 }
                 shareCands++;
                 agg.candidates++;
-                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), snapshot);
+                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live);
                 if (agg.candidates % 2000 == 0) {
                     progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
                             agg.candidates, (System.nanoTime() - versionStart) / 1e9));
@@ -341,15 +351,33 @@ public final class RestoreDeltas {
             progress(String.format("[%s] %s: %d entries listed in %.1fs, %d candidates",
                     folder, share, entries.size(), (System.nanoTime() - tList) / 1e9, shareCands));
         }
-        return new VersionStat(v.id(), v.timestamp(), folder, agg.candidates, agg.extracted,
-                agg.skippedLive, agg.skippedSelfDup, agg.skippedUnsupported, agg.skippedCorrupt,
-                agg.bytes);
+        VersionStat stat = new VersionStat(v.id(), v.timestamp(), folder, agg.candidates,
+                agg.extracted, agg.skippedLive, agg.skippedSelfDup, agg.skippedExisting,
+                agg.skippedUnsupported, agg.skippedCorrupt, agg.bytes);
+        progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
+        return stat;
     }
 
     /** Progress lines go to stdout and flush immediately (long runs are watched via logs). */
     private static void progress(String line) {
         System.out.println(line);
         System.out.flush();
+    }
+
+    /**
+     * One line per finished version: how many candidates it had and what became of each. Printed
+     * as soon as a version completes, so a long - or restarted - run is never silent about why it
+     * is (or is not) writing files.
+     */
+    static String formatVersionStat(VersionStat s, double elapsedSec) {
+        return String.format(
+                "v%-4d %s: %d candidate(s) -> %d extracted, %d live-skip, %d selfdup-skip, "
+                        + "%d already-exist%s%s (%.0fs)",
+                s.versionId(), s.folder(), s.candidates(), s.extracted(), s.skippedLive(),
+                s.skippedSelfDup(), s.skippedExisting(),
+                s.skippedCorrupt() > 0 ? ", CORRUPT-SKIP=" + s.skippedCorrupt() : "",
+                s.bytes() > 0 ? ", " + humanBytes(s.bytes()) : "",
+                elapsedSec);
     }
 
     /** Files only, keyed by share-relative path (directories are created on demand). */
@@ -365,7 +393,7 @@ public final class RestoreDeltas {
 
     private static void processFile(HyperBackup hb, ArchiveEntry e, Path tsDir, Options opts,
                                     Set<String> extractedHashes, VersionAgg agg, int versionId,
-                                    Map<String, LiveState> snapshot) throws IOException {
+                                    LiveCache live) throws IOException {
         Long ovf = e.virtualFileOffset();
         if (ovf == null || ovf == -1) {
             agg.skippedUnsupported++;
@@ -374,7 +402,41 @@ public final class RestoreDeltas {
             return;
         }
         String archivePath = e.share() + "/" + e.path();
-        LiveState ls = snapshot.get(archivePath);
+        Path target = tsDir.resolve(e.share()).resolve(e.path());
+        // Already extracted by an earlier run? Checked BEFORE the live copy on purpose: this is a
+        // cheap local stat, and on a restarted run it avoids a slow SMB stat (and possibly a byte
+        // scan) for files that are already done. Restarts are idempotent: an existing file with
+        // the same size IS this version's output, so skip it (and say so) instead of silently
+        // decoding and re-writing it. A size mismatch means the existing file is stale, so fall
+        // through.
+        if (Files.isRegularFile(target)) {
+            try {
+                if (Files.size(target) == e.size()) {
+                    agg.skippedExisting++;
+                    // Seed self-dedup from the file already on disk so a restarted run dedups
+                    // exactly like an uninterrupted one: a later version with identical content
+                    // still gets skipped instead of being written into this version's folder.
+                    // Hashing the existing file is a plain read - cheaper than the decode+write
+                    // it prevents, and safe: a corrupt seed only ever costs a re-extract, never
+                    // a wrong skip.
+                    if (opts.selfDedup()) {
+                        try {
+                            extractedHashes.add(HexFormat.of().formatHex(sha256OfFile(target)));
+                        } catch (IOException hashFail) {
+                            // unreadable seed: worst case a later identical file is re-extracted
+                        }
+                    }
+                    if (opts.verbose()) {
+                        System.out.println("skip (already extracted): " + archivePath);
+                    }
+                    return;
+                }
+            } catch (IOException gone) {
+                // vanished between the check and the stat: fall through and extract
+            }
+        }
+        // Live copy? Stat'd lazily (and memoized) by LiveCache - no up-front walk of the live tree.
+        LiveState ls = live.state(archivePath);
         if (ls != null) {
             boolean sizeMatch = ls.size() == e.size();
             if (sizeMatch && !opts.exactLive() && ls.mtimeSec() == e.mtimeSec()) {
@@ -388,8 +450,8 @@ public final class RestoreDeltas {
             }
             if (sizeMatch) {
                 // Same size but mtime differs (or --exact-live): settle it with a byte scan.
-                Path live = livePathFor(opts.liveMaps(), archivePath);
-                if (live != null && identicalToLive(hb, e, live)) {
+                Path liveFile = livePathFor(opts.liveMaps(), archivePath);
+                if (liveFile != null && identicalToLive(hb, e, liveFile)) {
                     agg.skippedLive++;
                     if (opts.verbose()) {
                         System.out.println("skip (live-identical, byte-scan): " + archivePath);
@@ -439,7 +501,6 @@ public final class RestoreDeltas {
             }
             return;
         }
-        Path target = tsDir.resolve(e.share()).resolve(e.path());
         Files.createDirectories(target.getParent());
         Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
         agg.extracted++;
@@ -447,6 +508,24 @@ public final class RestoreDeltas {
         if (opts.verbose()) {
             System.out.printf("extracted: %s (%s)%n", archivePath, humanBytes(e.size()));
         }
+    }
+
+    /** SHA-256 of a file's full contents, read in 64 KiB chunks. */
+    private static byte[] sha256OfFile(Path file) throws IOException {
+        MessageDigest md;
+        try {
+            md = MessageDigest.getInstance("SHA-256");
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+        byte[] buf = new byte[64 * 1024];
+        try (InputStream in = Files.newInputStream(file)) {
+            int got;
+            while ((got = in.read(buf)) > 0) {
+                md.update(buf, 0, got);
+            }
+        }
+        return md.digest();
     }
 
     /**
@@ -484,53 +563,57 @@ public final class RestoreDeltas {
     }
 
     /**
-     * Walk each mapped live directory once and record {@code (size, mtime_sec)} for every file,
-     * keyed by archive path ({@code PREFIX/rel}). Sidecar subtrees ({@code @eaDir},
-     * {@code *@SynoEAStream}, {@code *@SynoResource}) are pruned, mirroring {@link EntryTree}.
-     * Per-file stats run on a parallel stream; entries that vanish or cannot be read are simply
-     * left absent (treated as "no live copy", so they get extracted).
+     * Lazy replacement for an up-front live snapshot: instead of walking every mapped live
+     * directory before the first file is extracted, each archive path's live counterpart is
+     * stat'd the first time a candidate needs it, then memoized for the rest of the run - a path
+     * repeated across versions costs one stat. Unmapped paths and vanished/unreadable entries are
+     * memoized as absent (the old snapshot simply left them out), so both mean "no live copy".
+     * The cache lives for one {@link #run}: a fresh run re-stats, so live changes made between
+     * runs are picked up.
      */
-    private static Map<String, LiveState> snapshotLive(List<LiveMap> maps) throws IOException {
-        Map<String, LiveState> snap = new ConcurrentHashMap<>();
-        for (LiveMap m : maps) {
-            Path root = m.liveDir();
-            List<Path> files = new ArrayList<>();
-            Files.walkFileTree(root, new SimpleFileVisitor<>() {
-                @Override
-                public FileVisitResult preVisitDirectory(Path dir, BasicFileAttributes attrs) {
-                    if (!dir.equals(root) && Fs.isSidecar(dir.getFileName().toString())) {
-                        return FileVisitResult.SKIP_SUBTREE;
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
+    static final class LiveCache {
+        /** Memoized "no live copy" - ConcurrentHashMap cannot hold null values. */
+        private static final LiveState ABSENT = new LiveState(-1, -1);
 
-                @Override
-                public FileVisitResult visitFile(Path file, BasicFileAttributes attrs) {
-                    if (!Fs.isSidecar(file.getFileName().toString())) {
-                        files.add(file);
-                    }
-                    return FileVisitResult.CONTINUE;
-                }
+        private final List<LiveMap> maps;
+        private final ConcurrentHashMap<String, LiveState> cache = new ConcurrentHashMap<>();
+        private final AtomicLong statCount = new AtomicLong();
 
-                @Override
-                public FileVisitResult visitFileFailed(Path file, IOException exc) {
-                    return FileVisitResult.CONTINUE; // unreadable entry: treat as absent
-                }
-            });
-            String prefix = m.prefix();
-            files.parallelStream().forEach(p -> {
-                try {
-                    BasicFileAttributes a = Files.readAttributes(p, BasicFileAttributes.class);
-                    String rel = root.relativize(p).toString().replace('\\', '/');
-                    snap.put(prefix + "/" + rel,
-                            new LiveState(a.size(),
-                                    a.lastModifiedTime().toInstant().getEpochSecond()));
-                } catch (IOException gone) {
-                    // vanished or unreadable between walk and stat: leave absent
-                }
-            });
+        LiveCache(List<LiveMap> maps) {
+            this.maps = maps;
         }
-        return snap;
+
+        /**
+         * (size, mtime_sec) of the live counterpart, or {@code null} when the path is unmapped or
+         * has no readable live copy - both mean "no live dedup possible, extract it".
+         */
+        LiveState state(String archivePath) {
+            LiveState memo = cache.get(archivePath);
+            if (memo != null) {
+                return memo == ABSENT ? null : memo;
+            }
+            Path live = livePathFor(maps, archivePath);
+            LiveState st;
+            if (live == null) {
+                st = ABSENT; // unmapped prefix: never live-deduped
+            } else {
+                try {
+                    BasicFileAttributes a = Files.readAttributes(live, BasicFileAttributes.class);
+                    st = new LiveState(a.size(),
+                            a.lastModifiedTime().toInstant().getEpochSecond());
+                } catch (IOException gone) {
+                    st = ABSENT; // vanished or unreadable: same as the old snapshot's "left absent"
+                }
+                statCount.incrementAndGet();
+            }
+            cache.put(archivePath, st);
+            return st == ABSENT ? null : st;
+        }
+
+        /** How many distinct live paths were actually stat'd (everything else was a cache hit). */
+        long statCount() {
+            return statCount.get();
+        }
     }
 
     private static Path livePathFor(List<LiveMap> maps, String archivePath) {
@@ -561,6 +644,7 @@ public final class RestoreDeltas {
         int extracted;
         int skippedLive;
         int skippedSelfDup;
+        int skippedExisting;
         int skippedUnsupported;
         int skippedCorrupt;
         long bytes;
