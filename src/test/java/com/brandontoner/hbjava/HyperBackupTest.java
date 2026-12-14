@@ -292,6 +292,25 @@ class HyperBackupTest {
     }
 
     @Test
+    void recoversChunkWithCorruptIndexCrcButIntactPayload() throws Exception {
+        byte[] data = bytes("recoverable chunk contents\n");
+        Path hbk = SynthArchive.build(tmp, List.of(new SynthArchive.V(
+                Map.of("f.txt", List.of(data)))));
+        // Corrupt ONLY the bucket-index CRC field of record 0 (file offset 64 + 28), leaving the
+        // 28-byte prefix (clen/off/ulen/md5) and the payload intact - the CRC-field-only damage
+        // pattern confirmed in the field (a torn write that zeroed the CRC byte; the stored CRC's
+        // other bytes still matched). Extraction must recover the chunk via its MD5, not fail.
+        Path idx = hbk.resolve("Pool").resolve("0").resolve("0").resolve("0.index");
+        byte[] raw = Files.readAllBytes(idx);
+        raw[64 + 28] ^= (byte) 0xFF;
+        Files.write(idx, raw);
+        try (HyperBackup hb = HyperBackup.open(hbk)) {
+            assertArrayEquals(data, hb.readBytes(singleFile(hb, "f.txt")));
+            assertEquals(1L, hb.recoveredChunks(), "CRC-bad but MD5-valid chunk should be recovered");
+        }
+    }
+
+    @Test
     void encryptedArchivesAreRejectedWithoutACryptoProvider() throws Exception {
         Path hbk = SynthArchive.build(tmp, List.of(new SynthArchive.V(
                 Map.of("f.txt", List.of(bytes("secret\n"))))));

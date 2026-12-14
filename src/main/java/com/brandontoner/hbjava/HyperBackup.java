@@ -472,6 +472,22 @@ public final class HyperBackup implements Closeable {
         return EntryTree.read(db, share, crypto == null ? null : crypto::decryptName);
     }
 
+    /**
+     * The file tree of {@code share} in a specific version id, without changing the selected
+     * version (what {@link RestoreDeltas} needs to walk history). Depth-first, pre-order,
+     * sidecars pruned - same contract as {@link #entries(String)}.
+     *
+     * @throws HbkException if the share has no file list for {@code versionId}
+     */
+    public List<ArchiveEntry> entries(String share, int versionId) throws IOException {
+        requireUnlocked();
+        if (!shareVersions(share).contains(versionId)) {
+            throw new HbkException("share " + share + " has no file list for version " + versionId);
+        }
+        Path db = shareDb(share, versionId);
+        return EntryTree.read(db, share, crypto == null ? null : crypto::decryptName);
+    }
+
     /** Walk every share in the selected version, invoking {@code visitor} for each entry. */
     public void walk(ArchiveVisitor visitor) throws IOException {
         for (String share : shares()) {
@@ -518,6 +534,15 @@ public final class HyperBackup implements Closeable {
         ByteArrayOutputStream bos = new ByteArrayOutputStream();
         extract(entry, bos);
         return bos.toByteArray();
+    }
+
+    /**
+     * Number of chunks recovered despite a bad bucket-index CRC32 (corruption confined to the index
+     * record's CRC field; the extracted bytes are MD5-verified and correct). A rising count means
+     * the archive has damaged index records, not that extraction failed.
+     */
+    public long recoveredChunks() {
+        return chunks.recoveredChunks();
     }
 
     private void requireUnlocked() throws IOException {

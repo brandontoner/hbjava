@@ -1,6 +1,7 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-13.
+Read this first when starting a new chat. Last updated: 2026-12-14 (CRC-field recovery, live
+snapshot trust rule, and delta-restore speed work).
 
 ## What this is
 
@@ -8,6 +9,7 @@ Read this first when starting a new chat. Last updated: 2026-12-13.
 equivalent of [hbkit](https://github.com/brandontoner/hbkit) (Python). The goal is a library
 that can read the format: streaming file delivery via a callback interface, byte-exact
 extraction with per-chunk verification. Encryption support (Phase 2) is deliberately deferred.
+On top of the library, `RestoreDeltas` is a delta-restore CLI (see below).
 
 Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`:
 
@@ -19,8 +21,70 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 15/15 pass (14 `HyperBackupTest` + 1 `MainTest`). Nothing is committed to
-git yet beyond the original scaffold — commit when the user says so.
+`./gradlew test` → 24/24 pass (15 `HyperBackupTest` + 1 `MainTest` + 8 `RestoreDeltasTest`).
+Committed through `8de07f1` (Phase 1 library); RestoreDeltas + recovery work is uncommitted —
+commit when the user says so.
+
+## RestoreDeltas (delta-restore CLI)
+
+`src/main/java/com/brandontoner/hbjava/RestoreDeltas.java` — walks every version of an
+archive and writes `<out>/<yyyy-MM-dd_HH-mm-ss>/<share>/<path>` containing only files that
+(a) changed since the previous version and (b) are not byte-identical to a live copy.
+Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ archive.hbk"`
+(the `restore` JavaExec task; `--dry-run`, `--from/--to N`, `--verbose`, `--no-self-dedup`,
+`--allow-incomplete`, `--exact-live`, `--on-corrupt fail|skip` available).
+
+- **Changed-since-previous** = `size` or `mtime_sec` differs, or the path is new.
+  `off_virtual_file` and `ctime_sec` are deliberately excluded: Hyper Backup rewrites them for
+  every unchanged file whenever it regenerates the metadata index — measured on the real archive,
+  449k of 1.53M files differ on `ovf` between two adjacent versions vs only 144 on size and
+  ~78k on mtime, so including `ovf` flags ~40% of the tree every version. Directories are never
+  extracted (created on demand).
+- **Live dedup**: `--live PREFIX=DIR` maps archive path prefixes to live folders (longest
+  prefix wins). Each mapped dir is snapshotted once (parallel per-file size+mtime, sidecars
+  pruned); a candidate matching its live copy on `(size, mtime)` is skipped without reading a
+  byte (rsync quick-check semantics), and same-size-but-different-mtime is settled by a streaming
+  byte scan (`ComparatorStream`) stopping at the first mismatch. `--exact-live` scans every
+  same-size candidate. Then SHA-256 self-dedup of extracted content across timestamp folders.
+- **Atomic writes**: extract to `<out>/.staging/<name>.part`, commit with
+  `Files.move(REPLACE_EXISTING)` only after the hash is known; timestamp folders are created
+  at first commit, so fully-deduped versions leave no empty dirs. Proven in the field: a
+  crashed run left 148 complete files and zero `.part` strays.
+- **Version pinning**: uses the new `HyperBackup.entries(share, versionId)` overload (reads a
+  specific version's DB without mutating the selected-version state).
+- Known behaviour: versions with status != `Complete` are skipped (warning) unless
+  `--allow-incomplete`; `Pool/file_pool` whole-file dedup entries (`ovf < 0`) are counted in
+  `skippedUnsupported`; `@eaDir`/`*@SynoEAStream`/`*@SynoResource` sidecars pruned via `Fs.isSidecar`.
+
+## Real-archive facts (brandon-nas_1.hbk, E:\brandontoner-backup\)
+
+- **258 versions** (2024-12-08 → 2026-11-20); version id **65 is `Failure`** (skipped by
+  default). Per-share DBs exist for 257 versions (ids 50/200/400 absent from share DBs —
+  artifact of probing, not missing).
+- Shares: `@AppConfig` (2 rows), `docker` (4 rows), `homes` (**1,722,160 rows** at v692:
+  881,141 dirs + 841,019 files, 30,795 sidecars). `homes` id 1 = 86,843 rows. Steady-state
+  change rate ≈ 14.6k files/day.
+- **`Z:\` (\\Brandon-win-nas\d) = archive `homes/brandon`**, not the share root — confirmed by
+  matching top-level children (`Videos`, `Documents`, `backup`, `mini`, …) and shared files
+  (`Die Hard (1988).4k.mkv`). `Y:\` = `\\Brandon-win-nas\e`. `Z:\homes` does not exist.
+- Largest files: `Harry Potter and the Chamber of Secrets (2002).mkv` 89.6 GB,
+  `Hackers (1995).mkv` 74.7 GB, `Die Hard (1988).4k.mkv` 62.1 GB.
+- `Main --list` works on it (unencrypted; RESUME gap #2 "real-archive verification" is
+  partially closed — listing verified, extraction verified via RestoreDeltas spot runs).
+- Heavy operations are slow: `du` on `Pool/` and Python cross-version SQL diffs both time
+  out (>300 s / >600 s). Do analysis in Java or via targeted SQLite queries.
+- **Real corruption confirmed (2026-12-14).** Bucket 210517 (`Pool/0/102/1621.index.2` /
+  `1621.bucket.2`) has a torn/incomplete tail write. Of its 6,366 index records, 121 have a bad
+  CRC32: record **6245** lost only the *last byte* of its stored CRC (the 28-byte prefix is intact;
+  the payload LZ4-decodes and its MD5 matches → recoverable), and records **6246–6365** (the entire
+  tail) are all zero (pre-allocated padding, unreferenced). `ChunkReader.readChunk` now attempts
+  MD5 verification even when the index CRC fails, so a CRC-bad-but-MD5-valid chunk is **recovered**
+  (counted in `HyperBackup.recoveredChunks()`, reported in the restore summary as
+  `recovered N chunk(s)`) instead of failing. Only chunks whose MD5 *also* fails are corrupt;
+  `--on-corrupt fail|skip` controls whether the run aborts (default, with a stack trace naming the
+  version + file) or logs and continues. A CRC-bad record with a *garbage* prefix is rejected by a
+  bounds guard (`off + clen` must fit the bucket file, `ulen` ≤ 256 MiB) before any allocation, so
+  recovery can't be talked into an OOM. Regression: `HyperBackupTest`.
 
 ### Public API (`com.brandontoner.hbjava`)
 
@@ -41,7 +105,7 @@ git yet beyond the original scaffold — commit when the user says so.
 | class | role |
 |---|---|
 | `HyperBackup` | facade: open, versions, shares, walk, extract; layout discovery |
-| `ChunkReader` | the read chain: virtual_file → file_chunk → chunk_index → bucket index → bucket payload; LRU bucket cache; CRC32 + MD5 verification |
+| `ChunkReader` | the read chain: virtual_file → file_chunk → chunk_index → bucket index → bucket payload; LRU bucket cache; CRC32 + MD5 verification; MD5-fallback recovery of CRC-field-damaged chunks |
 | `ShardFamily` | `<N>.idx[.gen]` shard dirs concatenated into one logical stream; 64-byte header on shard 0; records start at offset 64; gap-safe reads |
 | `Codecs` | LZ4 block / zlib / stored decoding, MD5-verified; candidate order mirrors hbkit |
 | `EntryTree` | per-version `Config/@Share/<share>/<vid>.db` tree reader (`version_list`, `name_id_v2`/`pname_id_v2`); sidecar pruning; `NameDecryptor` hook for Phase 2 |
@@ -105,6 +169,21 @@ missing-archive errors, `parseMoment` intervals.
   MD5 matches (hbkit: `if not verify or md5 == md5`); with `verify=false` the first decodable
   candidate wins. An earlier draft had this inverted (`verify || md5Matches`) and silently
   accepted corrupted data that decoded to the right length.
+- **A bad bucket-index CRC32 ≠ a lost chunk.** The CRC (bytes 28..31) covers only the 28-byte
+  metadata prefix, NOT the payload — the MD5 over the decoded bytes is the authoritative integrity
+  check. Confirmed in the field: a torn write zeroed just the last CRC byte while the payload
+  stayed intact and MD5-valid. `ChunkReader.readChunk` therefore attempts MD5 verification even
+  when the CRC fails and *recovers* such chunks (counted via `HyperBackup.recoveredChunks()`)
+  instead of throwing. Recovery is bounds-guarded (`off + clen` must fit the bucket file,
+  `ulen` ≤ 256 MiB) so a garbage prefix can't drive an OOM allocation. Don't "simplify" this back
+  to CRC-only — it would turn recoverable corruption into hard failures.
+- **`Arrays.equals(a, aFrom, aTo, b, bFrom, bTo)` ranges are independent half-open spans** —
+  RestoreDeltas' live comparator first shipped as `(buf, 0, got, b, off, got)`, reusing `got`
+  as the END of both spans. That only works while `off == 0` (files < 64 KiB, one loop
+  iteration); once `off` advances past 64 KiB it threw
+  `IllegalArgumentException: fromIndex(65536) > toIndex(5443)` — on exactly the files we want
+  to skip (large, live-identical). Correct: `(buf, 0, got, b, off, off + got)`. Regression:
+  `RestoreDeltasTest.largeFilesAreComparedAcrossBufferBoundaries`.
 - **`Character.isDigit` is not ASCII-only** — version selectors must check `c < 128` too
   (hbkit: `text.isascii() and text.isdigit()`).
 - **lz4 coordinates**: use `at.yawk.lz4:lz4-java:1.16.0`. `org.lz4:lz4-java:1.8.1` publishes a

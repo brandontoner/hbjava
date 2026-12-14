@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
 /**
@@ -45,6 +46,13 @@ final class ChunkReader implements Closeable {
     private final CryptoProvider crypto; // nullable; Phase 2
     private final Map<Integer, Integer> bucketKeyIndex = new HashMap<>(); // encrypted archives only
 
+    /** Upper bound on a single chunk's decompressed size when attempting CRC-field recovery.
+     *  Real chunks are far smaller; this only stops a garbage {@code ulen} from driving an OOM
+     *  allocation on the recovery path. CRC-valid records are never subject to it. */
+    private static final int MAX_RECOVERY_DECOMPRESSED = 256 << 20; // 256 MiB
+
+    private final AtomicLong recoveredChunks = new AtomicLong();
+
     private final LinkedHashMap<Integer, Bucket> buckets =
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
@@ -69,6 +77,16 @@ final class ChunkReader implements Closeable {
         this.pool = pool;
         this.storedFirst = storedFirst;
         this.crypto = crypto;
+    }
+
+    /**
+     * Number of chunks whose bucket-index CRC32 failed but whose MD5-verified payload decoded
+     * cleanly - i.e. corruption confined to the index record's CRC field, where the chunk bytes
+     * themselves were intact and got recovered. A rising count means the archive has damaged
+     * index records, but the extracted data is still correct. See {@code readChunk}.
+     */
+    long recoveredChunks() {
+        return recoveredChunks.get();
     }
 
     /**
@@ -148,16 +166,34 @@ final class ChunkReader implements Closeable {
         int off = ByteBuffer.wrap(b.index(), boff + 4, 4).getInt();
         int ulen = ByteBuffer.wrap(b.index(), boff + 8, 4).getInt();
         byte[] md5 = Arrays.copyOfRange(b.index(), boff + 12, boff + 28);
+        if (clen < 0 || ulen < 0) {
+            throw new CorruptDataException("bucket " + bucketId + " record claims negative lengths");
+        }
+        // The index-record CRC32 (bytes 28..31) covers only the 28 metadata bytes, NOT the payload;
+        // the MD5 below is the authoritative check on the chunk bytes. A CRC failure with an intact
+        // prefix can still point at a chunk that is itself intact - e.g. a torn write that zeroed
+        // only the CRC field (seen in the field: bucket 210517 record 6245, where the stored CRC's
+        // top three bytes matched and just the last was zeroed). So a CRC mismatch no longer aborts
+        // immediately: we verify the MD5 and recover when it matches, failing only when the payload
+        // itself does not verify. This keeps "never silently wrong bytes" intact - recovery only
+        // ever returns MD5-verified data.
+        boolean crcBad = false;
         if (verify && n == 32) {
             int storedCrc = ByteBuffer.wrap(b.index(), boff + 28, 4).getInt();
             CRC32 crc = new CRC32();
             crc.update(b.index(), boff, 28);
-            if ((int) crc.getValue() != storedCrc) {
-                throw new CorruptDataException("bucket index CRC32 mismatch b" + bucketId + "@" + boff);
-            }
+            crcBad = ((int) crc.getValue()) != storedCrc;
         }
-        if (clen < 0 || ulen < 0) {
-            throw new CorruptDataException("bucket " + bucketId + " record claims negative lengths");
+        if (crcBad) {
+            // Guard the recovery path against a garbage prefix: the payload must fit inside the
+            // bucket file and the decompressed size must stay allocatable, otherwise refuse to
+            // chase a corrupt record (and risk an OOM on a bogus length) instead of trying to read.
+            long bucketLen = b.data().length();
+            if (off < 0 || off + clen > bucketLen || ulen > MAX_RECOVERY_DECOMPRESSED) {
+                throw new CorruptDataException("bucket index CRC32 mismatch b" + bucketId + "@" + boff
+                        + " with implausible fields (off=" + off + " clen=" + clen + " ulen=" + ulen
+                        + " bucketLen=" + bucketLen + ") - not recoverable");
+            }
         }
         b.data().seek(off);
         byte[] raw = new byte[clen];
@@ -170,8 +206,18 @@ final class ChunkReader implements Closeable {
         }
         byte[] data = Codecs.decode(raw, ulen, md5, verify, storedFirst);
         if (data == null) {
+            if (crcBad) {
+                throw new CorruptDataException("bucket index CRC32 and payload MD5 both mismatch"
+                        + " b" + bucketId + "@" + boff + " (want=" + ulen + ")");
+            }
             throw new CorruptDataException("MD5 mismatch b" + bucketId + "@" + boff
                     + ": no decoding matches (want=" + ulen + ")");
+        }
+        if (crcBad) {
+            // CRC was bad but the MD5-verified payload decoded cleanly: the corruption was confined
+            // to the index record's CRC field and the chunk bytes are correct. Count it so callers
+            // can see the archive has damaged index records even though extraction succeeded.
+            recoveredChunks.incrementAndGet();
         }
         return data;
     }

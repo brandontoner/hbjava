@@ -40,3 +40,12 @@ tasks.test {
 tasks.named<JavaExec>("run") {
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }
+
+// The delta-restore tool: gradlew restore --args="--out DIR --live PREFIX=LIVE <archive.hbk>"
+tasks.register<JavaExec>("restore") {
+    group = "application"
+    description = "Run RestoreDeltas: extract per-version deltas, deduped against live copies"
+    mainClass.set("com.brandontoner.hbjava.RestoreDeltas")
+    classpath = sourceSets["main"].runtimeClasspath
+    jvmArgs("--enable-native-access=ALL-UNNAMED")
+}

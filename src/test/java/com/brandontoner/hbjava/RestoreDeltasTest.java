@@ -1,0 +1,259 @@
+package com.brandontoner.hbjava;
+
+import org.junit.jupiter.api.Test;
+import org.junit.jupiter.api.io.TempDir;
+
+import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.nio.file.attribute.FileTime;
+import java.time.Instant;
+import java.time.ZoneId;
+import java.time.format.DateTimeFormatter;
+import java.util.List;
+import java.util.Map;
+
+import static org.junit.jupiter.api.Assertions.assertArrayEquals;
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+
+class RestoreDeltasTest {
+
+    private static final DateTimeFormatter FOLDER =
+            DateTimeFormatter.ofPattern("yyyy-MM-dd_HH-mm-ss");
+
+    private static final long T1 = 1700000000L;
+    private static final long T2 = T1 + 86400;
+    private static final long T3 = T2 + 86400;
+
+    private static String folder(long ts) {
+        return FOLDER.format(Instant.ofEpochSecond(ts).atZone(ZoneId.systemDefault()));
+    }
+
+    private static byte[] b(String s) {
+        return s.getBytes(StandardCharsets.UTF_8);
+    }
+
+    private static SynthArchive.V v(long ts, String status, Map<String, List<byte[]>> files) {
+        return new SynthArchive.V(files, ts, status, List.of("db_staging"));
+    }
+
+    /** The canonical 3-version archive: keep.txt never changes, chg.txt changes once, top.txt is deleted. */
+    private static Path threeVersionArchive(Path tmp) throws Exception {
+        return SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "a/keep.txt", List.of(b("SAME")),
+                        "a/chg.txt", List.of(b("V1")),
+                        "top.txt", List.of(b("NEW1")))),
+                v(T2, "Complete", Map.of(
+                        "a/keep.txt", List.of(b("SAME")),
+                        "a/chg.txt", List.of(b("V2")),
+                        "b/new.txt", List.of(b("NEW2")))),
+                v(T3, "Complete", Map.of(
+                        "a/keep.txt", List.of(b("SAME")),
+                        "a/chg.txt", List.of(b("V2")),
+                        "b/new.txt", List.of(b("NEW2"))))));
+    }
+
+    @Test
+    void extractsChangesOnlyAndSkipsLiveIdentical(@TempDir Path tmp) throws Exception {
+        Path archive = threeVersionArchive(tmp);
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live.resolve("a"));
+        Files.write(live.resolve("a/keep.txt"), b("SAME")); // already matches the backup
+        Files.write(live.resolve("a/chg.txt"), b("V0"));    // older than every backup version
+
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+
+        // v1 (baseline): chg.txt differs from live -> extract; top.txt has no live copy -> extract;
+        // keep.txt is live-identical -> skip
+        Path f1 = out.resolve(folder(T1));
+        assertEquals("V1", Files.readString(f1.resolve("db_staging/a/chg.txt")));
+        assertEquals("NEW1", Files.readString(f1.resolve("db_staging/top.txt")));
+        assertFalse(Files.exists(f1.resolve("db_staging/a/keep.txt")));
+
+        // v2: chg.txt changed to V2 (live still V0) -> extract; b/new.txt is new -> extract
+        Path f2 = out.resolve(folder(T2));
+        assertEquals("V2", Files.readString(f2.resolve("db_staging/a/chg.txt")));
+        assertEquals("NEW2", Files.readString(f2.resolve("db_staging/b/new.txt")));
+        assertFalse(Files.exists(f2.resolve("db_staging/a/keep.txt")));
+
+        // v3: nothing is new content-wise; chg/b-new were already extracted (self-dedup),
+        // keep is live-identical -> no folder at all
+        assertFalse(Files.exists(out.resolve(folder(T3))));
+
+        RestoreDeltas.VersionStat s1 = r.versions().get(0);
+        RestoreDeltas.VersionStat s2 = r.versions().get(1);
+        RestoreDeltas.VersionStat s3 = r.versions().get(2);
+        assertEquals(3, s1.candidates());
+        assertEquals(2, s1.extracted());
+        assertEquals(1, s1.skippedLive());
+        assertEquals(0, s1.skippedSelfDup());
+        assertEquals(3, s2.candidates());
+        assertEquals(2, s2.extracted());
+        assertEquals(1, s2.skippedLive());
+        assertEquals(3, s3.candidates());
+        assertEquals(0, s3.extracted());
+        assertEquals(1, s3.skippedLive());
+        assertEquals(2, s3.skippedSelfDup());
+        assertEquals(4, r.totalExtracted());
+        assertEquals(3, r.totalSkippedLive());
+        assertEquals(2, r.totalSkippedSelfDup());
+    }
+
+    @Test
+    void unmappedPrefixesAreNeverLiveDeduped(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("a/chg.txt", List.of(b("V1"))))));
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live.resolve("a"));
+        Files.write(live.resolve("a/chg.txt"), b("V1")); // identical to the backup file ...
+
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(new RestoreDeltas.LiveMap("db_staging/b", live)), // ... but not mapped
+                null, null, false, false, true, false));
+
+        // ... so it must still be extracted
+        assertEquals("V1", Files.readString(
+                out.resolve(folder(T1)).resolve("db_staging/a/chg.txt")));
+        assertEquals(1, r.versions().get(0).extracted());
+        assertEquals(0, r.versions().get(0).skippedLive());
+    }
+
+    @Test
+    void dryRunWritesNothing(@TempDir Path tmp) throws Exception {
+        Path archive = threeVersionArchive(tmp);
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(), null, null, true, false, true, false));
+
+        assertFalse(Files.exists(out.resolve(folder(T1))));
+        // no live map: every candidate of every version "would extract" (dry-run does not
+        // track self-dedup hashes, since it never decodes to a digest)
+        assertEquals(3, r.versions().get(0).extracted());
+        assertEquals(9, r.totalExtracted());
+    }
+
+    @Test
+    void selfDedupToggle(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("x.txt", List.of(b("DUP")))),
+                v(T2, "Complete", Map.of("x.txt", List.of(b("DUP"))))));
+        Path outOn = tmp.resolve("out-on");
+        RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outOn, List.of(), null, null, false, false, true, false));
+        assertTrue(Files.exists(outOn.resolve(folder(T1)).resolve("db_staging/x.txt")));
+        assertFalse(Files.exists(outOn.resolve(folder(T2)))); // same content, already extracted
+
+        Path outOff = tmp.resolve("out-off");
+        RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outOff, List.of(), null, null, false, false, false, false));
+        assertEquals("DUP", Files.readString(
+                outOff.resolve(folder(T2)).resolve("db_staging/x.txt")));
+    }
+
+    @Test
+    void largeFilesAreComparedAcrossBufferBoundaries(@TempDir Path tmp) throws Exception {
+        // 200 KB files force several 64 KiB comparison iterations (the regression case:
+        // the compare used to crash with fromIndex > toIndex once `off` passed 64 KiB)
+        byte[] content = new byte[200_000];
+        for (int i = 0; i < content.length; i++) {
+            content[i] = (byte) (i % 251);
+        }
+        byte[] diffLate = content.clone();
+        diffLate[150_000] ^= 0x7F; // differs only after the second buffer boundary
+
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "same.bin", List.of(content),
+                        "diff.bin", List.of(diffLate)))));
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live);
+        Files.write(live.resolve("same.bin"), content); // byte-identical to the backup
+        Files.write(live.resolve("diff.bin"), content); // differs at byte 150000
+
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+
+        RestoreDeltas.VersionStat s = r.versions().get(0);
+        assertEquals(1, s.skippedLive());   // same.bin: identical across all boundaries
+        assertEquals(1, s.extracted());    // diff.bin: mismatch found late -> extracted
+        assertFalse(Files.exists(out.resolve(folder(T1)).resolve("db_staging/same.bin")));
+        assertArrayEquals(diffLate, Files.readAllBytes(
+                out.resolve(folder(T1)).resolve("db_staging/diff.bin")));
+    }
+
+    @Test
+    void fromSeedsAgainstPredecessor(@TempDir Path tmp) throws Exception {
+        Path archive = threeVersionArchive(tmp);
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(), 2, 2, false, false, true, false));
+
+        assertFalse(Files.exists(out.resolve(folder(T1))));
+        assertFalse(Files.exists(out.resolve(folder(T3))));
+        Path f2 = out.resolve(folder(T2));
+        // keep.txt is unchanged content-wise but has no live copy here, so it is extracted once
+        assertEquals("SAME", Files.readString(f2.resolve("db_staging/a/keep.txt")));
+        assertEquals("V2", Files.readString(f2.resolve("db_staging/a/chg.txt")));
+        assertEquals("NEW2", Files.readString(f2.resolve("db_staging/b/new.txt")));
+        assertEquals(1, r.versions().size());
+        assertEquals(3, r.versions().get(0).extracted());
+    }
+
+    @Test
+    void trustsMatchingSizeAndMtimeUnlessExact(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("x.txt", List.of(b("SAME"))))));
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live);
+        Path lx = live.resolve("x.txt");
+        Files.write(lx, b("DIFF")); // same size as the backup file, different content
+        Files.setLastModifiedTime(lx, FileTime.from(Instant.ofEpochSecond(T1)));
+
+        // Default: size+mtime match the snapshot -> trusted, no byte scan, not extracted
+        Path outTrust = tmp.resolve("out-trust");
+        RestoreDeltas.Result rt = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outTrust, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+        assertEquals(1, rt.versions().get(0).skippedLive());
+        assertEquals(0, rt.versions().get(0).extracted());
+        assertFalse(Files.exists(outTrust.resolve(folder(T1)).resolve("db_staging/x.txt")));
+
+        // --exact-live: the byte scan finds the mismatch -> extracted
+        Path outExact = tmp.resolve("out-exact");
+        RestoreDeltas.Result re = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outExact, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false, true));
+        assertEquals(1, re.versions().get(0).extracted());
+        assertEquals("SAME", Files.readString(
+                outExact.resolve(folder(T1)).resolve("db_staging/x.txt")));
+    }
+
+    @Test
+    void skipsIncompleteVersionsUnlessAllowed(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("x.txt", List.of(b("A")))),
+                v(T2, "Running", Map.of("x.txt", List.of(b("B")))),
+                v(T3, "Complete", Map.of("x.txt", List.of(b("B"))))));
+
+        Path outDefault = tmp.resolve("out-default");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outDefault, List.of(), null, null, false, false, true, false));
+        assertEquals(2, r.versions().size()); // v2 skipped
+        assertFalse(Files.exists(outDefault.resolve(folder(T2))));
+
+        Path outAll = tmp.resolve("out-all");
+        RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                outAll, List.of(), null, null, false, true, true, false));
+        assertEquals("B", Files.readString(
+                outAll.resolve(folder(T2)).resolve("db_staging/x.txt")));
+    }
+}

@@ -27,6 +27,38 @@ try (HyperBackup hb = HyperBackup.open(Path.of("mybackup.hbk"))) {
 Version selection: `selectVersion(int)`, `selectVersion("@2026-12-01")`, or an
 `allowIncomplete` overload. The default is the newest complete version.
 
+## Delta restore
+
+`RestoreDeltas` walks every backup version and extracts, into
+`<out>/<backup-timestamp>/`, only the files that **changed since the previous version**
+and are **not already present byte-identically in a live copy**:
+
+```
+gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
+```
+
+- `--live PREFIX=DIR` (repeatable): maps an archive path prefix to its live counterpart
+  (`homes/brandon=Z:\` means archive `homes/brandon/x` ↔ `Z:\x`). Each mapped live dir is
+  snapshotted once (size + mtime per file, sidecars pruned). A candidate whose live copy matches
+  on **size and mtime** is skipped without reading a byte (rsync quick-check semantics); when the
+  size matches but the mtime differs, a streaming byte scan settles it, stopping at the first
+  mismatch. `--exact-live` skips the trust rule and byte-scans every same-size candidate.
+- Changed-since-previous is decided from `(size, mtime)` only. Hyper Backup rewrites chunk-list
+  offsets (`off_virtual_file`) and ctimes for untouched files whenever it regenerates the metadata
+  index — on a real archive that flags ~40% of the tree every version — so those are excluded.
+- `--on-corrupt fail|skip`: what to do when an archive checksum disagrees with the data. `fail`
+  (default) aborts with a stack trace plus the version and file that triggered it; `skip` logs the
+  file, counts it, and carries on. Before giving up on a chunk, hbjava verifies the payload MD5
+  even when the index-record CRC32 is bad — corruption confined to the CRC field (a torn write) is
+  **recovered**, not failed, and the run ends with a `recovered N chunk(s)` note. Only chunks whose
+  MD5 also fails are treated as corrupt.
+- `--self-dedup` (default on): SHA-256 of extracted content suppresses repeats across
+  timestamp folders. `--from N --to N` scopes the version range; `--dry-run` counts
+  without writing; `--verbose` logs every decision; `--allow-incomplete` includes versions
+  whose status isn't "Complete".
+- Writes go to a `.staging/` file first and are moved into place atomically, so an
+  interrupted run never leaves half-written files.
+
 ## Building
 
 ```
