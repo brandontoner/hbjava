@@ -16,6 +16,7 @@ import java.util.Map;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RestoreDeltasTest {
@@ -530,5 +531,58 @@ class RestoreDeltasTest {
         assertTrue(warned.contains("path collision"), "collision must be warned about: " + warned);
         assertTrue(warned.contains("Same.txt") && warned.contains("same.txt"),
                 "warning must name both sources: " + warned);
+    }
+
+    @Test
+    void pathLimitProblemFlagsOverlongTargets() {
+        // Pure string arithmetic; lengths are read back from the built paths, never
+        // hand-computed (hand-counted segment lengths have burned this test twice).
+        Path at = Path.of("root");
+        for (int i = 0; i < 15; i++) {
+            at = at.resolve("seg0123456789ab");
+        }
+        int len = at.toString().length();
+        // Exactly at the limit is fine; one step over is not.
+        assertNull(RestoreDeltas.pathLimitProblem(at, len));
+        Path over = at.resolve("seg");
+        int overLen = over.toString().length();
+        assertEquals("total " + overLen + " > " + len, RestoreDeltas.pathLimitProblem(over, len));
+        // ...unless the machine supports long paths.
+        assertNull(RestoreDeltas.pathLimitProblem(over, 32000));
+        // A normal path is fine anywhere.
+        assertNull(RestoreDeltas.pathLimitProblem(Path.of("root", "a", "b.txt"), 259));
+        // The per-component cap (255) is absolute - long-path support does not lift it.
+        Path wideName = Path.of("root").resolve("x".repeat(256));
+        assertEquals("component 256 > 255", RestoreDeltas.pathLimitProblem(wideName, 32000));
+        assertEquals("component 256 > 255", RestoreDeltas.pathLimitProblem(wideName, 259));
+    }
+
+    @Test
+    void skipsFilesWhoseTargetPathExceedsWindowsLimits(@TempDir Path tmp) throws Exception {
+        // A single name component over NTFS's absolute 255-char cap cannot be restored to
+        // Windows no matter what the machine does about long paths. The check is pure string
+        // arithmetic, so this is deterministic on any OS: warn, count, carry on.
+        String tooLongName = "L".repeat(260);
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "ok.txt", List.of(b("fine")),
+                        tooLongName, List.of(b("too big"))))));
+        Path out = tmp.resolve("out");
+        java.io.PrintStream realErr = System.err;
+        java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+        RestoreDeltas.Result r;
+        try {
+            System.setErr(new java.io.PrintStream(errBuf, true));
+            r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                    out, List.of(), null, null, false, false, true, false));
+        } finally {
+            System.setErr(realErr);
+        }
+        assertEquals(1, r.versions().get(0).skippedTooLong());
+        assertEquals(1, r.totalExtracted(), "the well-behaved file must still extract");
+        assertEquals("fine", Files.readString(out.resolve(folder(T1)).resolve("db_staging/ok.txt")));
+        String warned = errBuf.toString(StandardCharsets.UTF_8);
+        assertTrue(warned.contains("path-length limit"), "skip must be warned about: " + warned);
+        assertTrue(warned.contains(tooLongName), "warning must name the file: " + warned);
     }
 }

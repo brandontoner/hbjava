@@ -66,12 +66,19 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   Win32 silently strips) are escaped too. Names that still collide on a case-insensitive file
   system (`Same.txt` vs `same.txt`) get a deterministic `~<hash>` suffix and a warning naming
   both sources — counted as `COLLISION-RENAMED=n`, never a silent overwrite.
+- **Path length**: Windows caps full paths at MAX_PATH (259 usable chars) unless long-path
+  support is on, and caps every name component at 255 chars regardless. The run probes the
+  machine's real limit once (a deep write under `.staging/`) and reports it at startup; files
+  whose target exceeds it — or any single component over 255 — are warned about by name, counted
+  as `too-long-skipped` / `TOO-LONG=n`, and skipped, rather than aborting a multi-hour restore
+  over one deep path. Staging names are bare UUIDs: scratch space, never user-visible, always
+  within every limit.
 - `--self-dedup` (default on): SHA-256 of extracted content suppresses repeats across
   timestamp folders — **within a single run**. The hash set is per-run memory; it is never rebuilt
   by re-reading the output tree on a re-run (see the restart note below). `--from N --to N` scopes
   the version range; `--dry-run` counts without writing; `--verbose` logs every decision;
   `--allow-incomplete` includes versions whose status isn't "Complete".
-- Writes go to a `.staging/` file first and are moved into place atomically, so an
+- Writes go to a `.staging/` file (bare UUID name) first and are moved into place atomically, so an
   interrupted run never leaves half-written files.
 - Restarts are idempotent and never silent: a file already in `<out>/<timestamp>/` at the same
   size counts as **already extracted** — checked before the live copy, since that is a cheap local
@@ -80,7 +87,7 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   already extracted may be written again under the new version's folder — a duplicate copy, never
   a wrong or missing file. A startup line and a
   per-version summary — `candidates -> extracted / live-skip / selfdup-skip / already-exist`
-  (plus `COLLISION-RENAMED=n` / `UNSUPPORTED=n` / `CORRUPT-SKIP=n` when non-zero) —
+  (plus `COLLISION-RENAMED=n` / `TOO-LONG=n` / `UNSUPPORTED=n` / `CORRUPT-SKIP=n` when non-zero) —
   print as each version finishes, so a resumed run always says what it is doing, or why it is
   writing nothing.
 

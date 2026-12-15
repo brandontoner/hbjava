@@ -23,6 +23,7 @@ import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
+import java.util.UUID;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 
@@ -160,6 +161,7 @@ public final class RestoreDeltas {
             int skippedSelfDup,
             int skippedExisting,
             int renamedCollision,
+            int skippedTooLong,
             int skippedUnsupported,
             int skippedCorrupt,
             long bytes) {
@@ -191,6 +193,10 @@ public final class RestoreDeltas {
 
         public int totalRenamedCollisions() {
             return versions.stream().mapToInt(VersionStat::renamedCollision).sum();
+        }
+
+        public int totalSkippedTooLong() {
+            return versions.stream().mapToInt(VersionStat::skippedTooLong).sum();
         }
 
         public int totalSkippedCorrupt() {
@@ -226,10 +232,11 @@ public final class RestoreDeltas {
             // Per-version summaries are printed as each version finishes (see processVersion),
             // so only the run total is repeated here.
             System.out.printf("total: %d version(s), %d extracted, %d live-skipped, %d selfdup-skipped, "
-                            + "%d already-existed, %d collision-renamed, %d corrupt-skipped, "
-                            + "%d unsupported-skipped, %s%n",
+                            + "%d already-existed, %d collision-renamed, %d too-long-skipped, "
+                            + "%d corrupt-skipped, %d unsupported-skipped, %s%n",
                     r.versions().size(), r.totalExtracted(), r.totalSkippedLive(),
                     r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalRenamedCollisions(),
+                    r.totalSkippedTooLong(),
                     r.totalSkippedCorrupt(),
                     r.totalSkippedUnsupported(),
                     humanBytes(r.totalBytes()));
@@ -238,6 +245,12 @@ public final class RestoreDeltas {
                         + " file on a case-insensitive file system (names differing only in case,"
                         + " or reserved-name/%XX edges); each was restored under a '~<hash>' name"
                         + " instead - see the warnings above for the source pair");
+            }
+            if (r.totalSkippedTooLong() > 0) {
+                System.out.println("note: too-long-skipped files exceed this machine's path-length"
+                        + " limit (see the 'path limits' line above; NTFS's 255-per-component cap"
+                        + " holds even with long-path support) and cannot be restored here as-is;"
+                        + " every warning above names the file");
             }
             if (r.totalSkippedUnsupported() > 0) {
                 System.out.println("note: unsupported-skipped files are whole-file dedup entries"
@@ -277,6 +290,13 @@ public final class RestoreDeltas {
                             + " (%d mapping(s))",
                     opts.liveMaps().size()));
         }
+        // Windows path-length policy for THIS machine, probed once per run: MAX_PATH (259 usable
+        // chars) unless long-path support is on in both the OS policy and this JVM's manifest -
+        // only a real deep write answers that. Targets over the limit (or over NTFS's absolute
+        // 255-per-component cap) cannot be restored here: they are skipped with a warning.
+        int maxPathLen = probePathLimit(opts.out().resolve(".staging"));
+        progress(String.format("path limits: %d chars total, 255 per name component%s",
+                maxPathLen, maxPathLen > 260 ? " (long paths supported)" : ""));
         List<VersionStat> stats = new ArrayList<>();
         Set<String> extractedHashes = new HashSet<>();
         // Target path (lowercased) -> owning archive path, for the collision backstop: two
@@ -335,7 +355,7 @@ public final class RestoreDeltas {
                 }
                 String folder = uniqueFolder(v, usedFolders);
                 stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        live, targetOwners));
+                        live, targetOwners, maxPathLen));
             }
             recovered = hb.recoveredChunks();
         }
@@ -357,7 +377,8 @@ public final class RestoreDeltas {
                                               Map<String, Map<String, ArchiveEntry>> prevByShare,
                                               List<String> shares,
                                               LiveCache live,
-                                              Map<String, String> targetOwners) throws IOException {
+                                              Map<String, String> targetOwners,
+                                              int maxPathLen) throws IOException {
         Path tsDir = opts.out().resolve(folder);
         VersionAgg agg = new VersionAgg();
         long versionStart = System.nanoTime();
@@ -382,7 +403,8 @@ public final class RestoreDeltas {
                 }
                 shareCands++;
                 agg.candidates++;
-                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live, targetOwners);
+                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live, targetOwners,
+                        maxPathLen);
                 if (agg.candidates % 2000 == 0) {
                     progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
                             agg.candidates, (System.nanoTime() - versionStart) / 1e9));
@@ -394,7 +416,8 @@ public final class RestoreDeltas {
         }
         VersionStat stat = new VersionStat(v.id(), v.timestamp(), folder, agg.candidates,
                 agg.extracted, agg.skippedLive, agg.skippedSelfDup, agg.skippedExisting,
-                agg.renamedCollision, agg.skippedUnsupported, agg.skippedCorrupt, agg.bytes);
+                agg.renamedCollision, agg.skippedTooLong, agg.skippedUnsupported,
+                agg.skippedCorrupt, agg.bytes);
         progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
         return stat;
     }
@@ -413,10 +436,11 @@ public final class RestoreDeltas {
     static String formatVersionStat(VersionStat s, double elapsedSec) {
         return String.format(
                 "v%-4d %s: %d candidate(s) -> %d extracted, %d live-skip, %d selfdup-skip, "
-                        + "%d already-exist%s%s%s%s (%.0fs)",
+                        + "%d already-exist%s%s%s%s%s (%.0fs)",
                 s.versionId(), s.folder(), s.candidates(), s.extracted(), s.skippedLive(),
                 s.skippedSelfDup(), s.skippedExisting(),
                 s.renamedCollision() > 0 ? ", COLLISION-RENAMED=" + s.renamedCollision() : "",
+                s.skippedTooLong() > 0 ? ", TOO-LONG=" + s.skippedTooLong() : "",
                 s.skippedUnsupported() > 0 ? ", UNSUPPORTED=" + s.skippedUnsupported() : "",
                 s.skippedCorrupt() > 0 ? ", CORRUPT-SKIP=" + s.skippedCorrupt() : "",
                 s.bytes() > 0 ? ", " + humanBytes(s.bytes()) : "",
@@ -436,7 +460,8 @@ public final class RestoreDeltas {
 
     private static void processFile(HyperBackup hb, ArchiveEntry e, Path tsDir, Options opts,
                                     Set<String> extractedHashes, VersionAgg agg, int versionId,
-                                    LiveCache live, Map<String, String> targetOwners)
+                                    LiveCache live, Map<String, String> targetOwners,
+                                    int maxPathLen)
             throws IOException {
         Long ovf = e.virtualFileOffset();
         if (ovf == null || ovf < 0) {
@@ -458,6 +483,19 @@ public final class RestoreDeltas {
         // the real archive has a file named "Clue Crew? ... (01|15|2020).mp4") are percent-
         // escaped here, deterministically; see sanitizeSegment for the exact rules.
         Path target = tsDir.resolve(sanitizeSegment(e.share())).resolve(sanitizePath(e.path()));
+        // Path-length gate, before anything expensive: NTFS caps every name component at 255
+        // chars regardless of long-path support, and the full path at the machine's probed limit
+        // (259 usable MAX_PATH chars unless long paths are on). Such files cannot be restored to
+        // this drive at all - warn, count, carry on, rather than abort a multi-hour restore over
+        // one deep path (a real example: a .gradle/caches transforms file whose full target path
+        // is ~310 chars).
+        String tooLong = pathLimitProblem(target, maxPathLen);
+        if (tooLong != null) {
+            agg.skippedTooLong++;
+            System.err.printf("warning: %s/%s: target path %s - skipping (Windows path-length"
+                    + " limit)%n", e.share(), e.path(), tooLong);
+            return;
+        }
         // Collision backstop: sanitization is injective per character, but the file system is
         // not - two archive entries differing only in case (or hitting a reserved-name edge)
         // still land on one Windows path. First claim keeps it; later ones get a deterministic
@@ -530,7 +568,11 @@ public final class RestoreDeltas {
         // actually committed, so versions whose every candidate got deduped leave no empty dirs.
         Path staging = opts.out().resolve(".staging");
         Files.createDirectories(staging);
-        Path staged = staging.resolve(sanitizePath(archivePath).replace('/', '_') + ".part");
+        // Staging names carry no meaning - scratch space, never user-visible, gone the moment a
+        // file commits - so a bare UUID keeps them 41 chars (within every limit, always) and
+        // unique. The old flattened-path name blew past NTFS's 255-per-component cap on deep
+        // archive paths (a real .gradle/caches transforms path flattened to 267 chars).
+        Path staged = staging.resolve(UUID.randomUUID() + ".part");
         byte[] hash;
         try (OutputStream raw = Files.newOutputStream(staged);
              HashingOutputStream hos = new HashingOutputStream(raw)) {
@@ -815,6 +857,62 @@ public final class RestoreDeltas {
         }
     }
 
+    /**
+     * Why this target path cannot be written on this file system, or {@code null} if it can.
+     * {@code "component N > 255"} when a single name exceeds NTFS's absolute per-component cap
+     * (long-path support does not lift it); {@code "total N > M"} when the full path exceeds the
+     * machine's probed limit ({@code maxPathLen}). Pure string arithmetic - no file system access.
+     */
+    static String pathLimitProblem(Path target, int maxPathLen) {
+        for (int i = 0; i < target.getNameCount(); i++) {
+            int len = target.getName(i).toString().length();
+            if (len > 255) {
+                return "component " + len + " > 255";
+            }
+        }
+        int total = target.toString().length();
+        return total > maxPathLen ? "total " + total + " > " + maxPathLen : null;
+    }
+
+    /**
+     * Probe this machine's effective per-path character limit, once per run. Windows caps paths
+     * at MAX_PATH (260 including the terminator, so 259 usable) unless long-path support is on
+     * in BOTH the OS policy (LongPathsEnabled) and the application's manifest (longPathAware) -
+     * and java.exe's manifest is not ours to edit, so only a real deep write answers the question.
+     * Returns 259 when unsupported, 32000 when supported (NTFS allows 32767; keep headroom).
+     * Best-effort: any failure means the conservative answer; probe leftovers under .staging are
+     * removed here and, failing that, by the run's end-of-run sweep.
+     */
+    private static int probePathLimit(Path staging) {
+        Path root = staging.resolve("lp-probe");
+        try {
+            Files.createDirectories(root);
+            Path deep = root;
+            while (deep.toString().length() < 280) {
+                deep = deep.resolve("lp0123456789abcdef");
+            }
+            Files.createDirectories(deep);
+            Path probe = deep.resolve("probe.txt");
+            Files.writeString(probe, "x");
+            boolean ok = "x".equals(Files.readString(probe));
+            try {
+                Files.deleteIfExists(probe);
+            } catch (IOException ignore) {
+                // best effort
+            }
+            for (Path d = deep; d != null && d.startsWith(root); d = d.getParent()) {
+                try {
+                    Files.deleteIfExists(d);
+                } catch (IOException ignore) {
+                    // best effort
+                }
+            }
+            return ok ? 32000 : 259;
+        } catch (IOException | RuntimeException unsupported) {
+            return 259;
+        }
+    }
+
     private static String uniqueFolder(BackupVersion v, Set<String> used) {
         String base = v.timestamp() == null
                 ? "version-" + v.id()
@@ -835,6 +933,7 @@ public final class RestoreDeltas {
         int skippedSelfDup;
         int skippedExisting;
         int renamedCollision;
+        int skippedTooLong;
         int skippedUnsupported;
         int skippedCorrupt;
         long bytes;

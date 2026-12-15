@@ -21,10 +21,11 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 28/28 pass (15 `HyperBackupTest` + 1 `MainTest` + 12 `RestoreDeltasTest`).
-Committed through `50c5b29` (re-runs trust existing output on size alone instead of re-hashing
-the tree — the dedup set is per-run memory; before that, `10af86b`: whole-file dedup guard,
-skip any `ovf < 0` with per-file warnings and `skippedUnsupported` counts instead of aborting).
+`./gradlew test` → 33/33 pass (15 `HyperBackupTest` + 1 `MainTest` + 17 `RestoreDeltasTest`).
+Committed through the Windows path-length fix (UUID staging names; over-long targets skipped
+with `TOO-LONG=n` counts instead of aborting; before that, `4b04af9`: Windows-illegal-name
+sanitization with a collision-rename backstop, `50c5b29`: re-runs trust existing output on
+size alone, `10af86b`: whole-file dedup guard, skip any `ovf < 0` instead of aborting).
 
 ## RestoreDeltas (delta-restore CLI)
 
@@ -51,7 +52,7 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   `--exact-live` scans every same-size candidate. Then SHA-256 self-dedup of extracted content
   across timestamp folders — within the run only; the dedup set is per-run memory, and re-runs
   trust existing output on size alone instead of re-hashing the tree (see pitfalls).
-- **Atomic writes**: extract to `<out>/.staging/<name>.part`, commit with
+- **Atomic writes**: extract to `<out>/.staging/<uuid>.part`, commit with
   `Files.move(REPLACE_EXISTING)` only after the hash is known; timestamp folders are created
   at first commit, so fully-deduped versions leave no empty dirs. Proven in the field: a
   crashed run left 148 complete files and zero `.part` strays.
@@ -59,6 +60,13 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   NAS is Linux) are percent-escaped per segment, deterministically; clean names pass through
   byte-identical. Entries that still collide on a case-insensitive file system (case-only
   differences) get a `~<sha256-8>` suffix + warning, counted `COLLISION-RENAMED` (see pitfalls).
+- **Path length**: the machine's effective path limit is probed once per run (a deep write under
+  `.staging/`: 259 usable MAX_PATH chars, or 32000 with long-path support) and reported at
+  startup. Targets over the limit — or any single name component over NTFS's absolute 255-char
+  cap, which long-path support does not lift — are warned about by name, counted `TOO-LONG=n` /
+  `too-long-skipped`, and skipped; the run carries on. Staging names are bare UUIDs (scratch,
+  never user-visible, always within every limit) — the old flattened-path name blew past the
+  255-per-component cap on a real `.gradle/caches` transforms path (267 chars flattened).
 - **Version pinning**: uses the new `HyperBackup.entries(share, versionId)` overload (reads a
   specific version's DB without mutating the selected-version state).
 - Known behaviour: versions with status != `Complete` are skipped (warning) unless
@@ -267,6 +275,22 @@ missing-archive errors, `parseMoment` intervals.
   to a naive replace-to-`_` scheme — that is not injective (`a?b` and `a|b` would collide).
   Regressions: `RestoreDeltasTest.sanitizeSegmentEscapesWindowsIllegalNames`,
   `extractsWindowsIllegalNamesSanitized`, `caseCollisionsAreRenamedNotOverwritten`.
+- **Windows path length kills deep archive paths twice over.** Real example (user-reported,
+  2026-12-14): a `.gradle/caches/8.10/transforms/...` file flattened into a 267-char staging
+  name blew past NTFS's absolute 255-char per-component cap — `FileSystemException: ... filename,
+  directory name, or volume label syntax is incorrect` from `Files.newOutputStream`; the full
+  target path was ~310 chars, past MAX_PATH too. Two fixes: staging names are bare UUIDs (scratch,
+  never user-visible — the old flattened-path naming was the only reason they could get long);
+  and `processFile` gates every target through `pathLimitProblem` (component > 255, or total > the
+  machine's probed limit) BEFORE any write — warn by name, count `TOO-LONG=n`, skip, carry on,
+  same policy as `ovf < 0` and corrupt skips. The machine's limit is probed once per run
+  (`probePathLimit`: a real deep write under `.staging/`, because java.exe's manifest is not ours
+  to edit — LongPathsEnabled alone is not enough, the app must be `longPathAware` too); 259 if
+  unsupported, 32000 if supported. The per-component cap holds even WITH long-path support —
+  don't gate only on total length. Regressions:
+  `RestoreDeltasTest.pathLimitProblemFlagsOverlongTargets` (read lengths back from built paths —
+  hand-computed segment lengths burned this test twice),
+  `skipsFilesWhoseTargetPathExceedsWindowsLimits`.
 
 ## Format quick reference
 
