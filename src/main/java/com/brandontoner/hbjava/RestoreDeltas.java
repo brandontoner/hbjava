@@ -4,6 +4,7 @@ import java.io.FilterOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -19,6 +20,7 @@ import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
@@ -51,6 +53,12 @@ import java.util.concurrent.atomic.AtomicLong;
  * this extracts content, it does not mirror deletions. Unchanged files appear only in the
  * version where they last changed; the first processed version is the baseline and contains
  * everything that is not already live.
+ *
+ * <p>Name safety: the source NAS is Linux and stores names Windows cannot ({@code |}, {@code ?},
+ * control characters), so every path segment is percent-escaped deterministically (see
+ * {@link #sanitizeSegment}) - clean names pass through byte-identical. Entries that still collide
+ * on a case-insensitive file system (names differing only in case) get a {@code ~<hash>} suffix
+ * and a warning, never a silent overwrite.
  *
  * <pre>
  * usage: restore-deltas --out DIR &lt;archive.hbk&gt; [options]
@@ -151,6 +159,7 @@ public final class RestoreDeltas {
             int skippedLive,
             int skippedSelfDup,
             int skippedExisting,
+            int renamedCollision,
             int skippedUnsupported,
             int skippedCorrupt,
             long bytes) {
@@ -178,6 +187,10 @@ public final class RestoreDeltas {
 
         public int totalSkippedExisting() {
             return versions.stream().mapToInt(VersionStat::skippedExisting).sum();
+        }
+
+        public int totalRenamedCollisions() {
+            return versions.stream().mapToInt(VersionStat::renamedCollision).sum();
         }
 
         public int totalSkippedCorrupt() {
@@ -213,11 +226,19 @@ public final class RestoreDeltas {
             // Per-version summaries are printed as each version finishes (see processVersion),
             // so only the run total is repeated here.
             System.out.printf("total: %d version(s), %d extracted, %d live-skipped, %d selfdup-skipped, "
-                            + "%d already-existed, %d corrupt-skipped, %d unsupported-skipped, %s%n",
+                            + "%d already-existed, %d collision-renamed, %d corrupt-skipped, "
+                            + "%d unsupported-skipped, %s%n",
                     r.versions().size(), r.totalExtracted(), r.totalSkippedLive(),
-                    r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalSkippedCorrupt(),
+                    r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalRenamedCollisions(),
+                    r.totalSkippedCorrupt(),
                     r.totalSkippedUnsupported(),
                     humanBytes(r.totalBytes()));
+            if (r.totalRenamedCollisions() > 0) {
+                System.out.println("note: collision-renamed files would have overwritten a different"
+                        + " file on a case-insensitive file system (names differing only in case,"
+                        + " or reserved-name/%XX edges); each was restored under a '~<hash>' name"
+                        + " instead - see the warnings above for the source pair");
+            }
             if (r.totalSkippedUnsupported() > 0) {
                 System.out.println("note: unsupported-skipped files are whole-file dedup entries"
                         + " (negative off_virtual_file, Pool/file_pool) - hbjava cannot decode that"
@@ -258,6 +279,11 @@ public final class RestoreDeltas {
         }
         List<VersionStat> stats = new ArrayList<>();
         Set<String> extractedHashes = new HashSet<>();
+        // Target path (lowercased) -> owning archive path, for the collision backstop: two
+        // archive entries that sanitize to the same Windows path (case-only differences, the
+        // reserved-name and %XX edges) must never silently overwrite each other. Per-run memory,
+        // ~1.5M entries on a full archive - cheap next to the dedup hash set.
+        Map<String, String> targetOwners = new ConcurrentHashMap<>();
         long recovered = 0;
         try (HyperBackup hb = HyperBackup.open(archive)) {
             List<BackupVersion> vs = new ArrayList<>(hb.versions());
@@ -309,7 +335,7 @@ public final class RestoreDeltas {
                 }
                 String folder = uniqueFolder(v, usedFolders);
                 stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        live));
+                        live, targetOwners));
             }
             recovered = hb.recoveredChunks();
         }
@@ -330,7 +356,8 @@ public final class RestoreDeltas {
                                               Options opts, Set<String> extractedHashes,
                                               Map<String, Map<String, ArchiveEntry>> prevByShare,
                                               List<String> shares,
-                                              LiveCache live) throws IOException {
+                                              LiveCache live,
+                                              Map<String, String> targetOwners) throws IOException {
         Path tsDir = opts.out().resolve(folder);
         VersionAgg agg = new VersionAgg();
         long versionStart = System.nanoTime();
@@ -355,7 +382,7 @@ public final class RestoreDeltas {
                 }
                 shareCands++;
                 agg.candidates++;
-                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live);
+                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live, targetOwners);
                 if (agg.candidates % 2000 == 0) {
                     progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
                             agg.candidates, (System.nanoTime() - versionStart) / 1e9));
@@ -367,7 +394,7 @@ public final class RestoreDeltas {
         }
         VersionStat stat = new VersionStat(v.id(), v.timestamp(), folder, agg.candidates,
                 agg.extracted, agg.skippedLive, agg.skippedSelfDup, agg.skippedExisting,
-                agg.skippedUnsupported, agg.skippedCorrupt, agg.bytes);
+                agg.renamedCollision, agg.skippedUnsupported, agg.skippedCorrupt, agg.bytes);
         progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
         return stat;
     }
@@ -386,9 +413,10 @@ public final class RestoreDeltas {
     static String formatVersionStat(VersionStat s, double elapsedSec) {
         return String.format(
                 "v%-4d %s: %d candidate(s) -> %d extracted, %d live-skip, %d selfdup-skip, "
-                        + "%d already-exist%s%s%s (%.0fs)",
+                        + "%d already-exist%s%s%s%s (%.0fs)",
                 s.versionId(), s.folder(), s.candidates(), s.extracted(), s.skippedLive(),
                 s.skippedSelfDup(), s.skippedExisting(),
+                s.renamedCollision() > 0 ? ", COLLISION-RENAMED=" + s.renamedCollision() : "",
                 s.skippedUnsupported() > 0 ? ", UNSUPPORTED=" + s.skippedUnsupported() : "",
                 s.skippedCorrupt() > 0 ? ", CORRUPT-SKIP=" + s.skippedCorrupt() : "",
                 s.bytes() > 0 ? ", " + humanBytes(s.bytes()) : "",
@@ -408,7 +436,8 @@ public final class RestoreDeltas {
 
     private static void processFile(HyperBackup hb, ArchiveEntry e, Path tsDir, Options opts,
                                     Set<String> extractedHashes, VersionAgg agg, int versionId,
-                                    LiveCache live) throws IOException {
+                                    LiveCache live, Map<String, String> targetOwners)
+            throws IOException {
         Long ovf = e.virtualFileOffset();
         if (ovf == null || ovf < 0) {
             // Whole-file dedup entry: a negative off_virtual_file means the file's content lives
@@ -425,7 +454,16 @@ public final class RestoreDeltas {
             return;
         }
         String archivePath = e.share() + "/" + e.path();
-        Path target = tsDir.resolve(e.share()).resolve(e.path());
+        // Windows-illegal characters (the NAS is Linux and happily stores '|', '?', ':' etc. -
+        // the real archive has a file named "Clue Crew? ... (01|15|2020).mp4") are percent-
+        // escaped here, deterministically; see sanitizeSegment for the exact rules.
+        Path target = tsDir.resolve(sanitizeSegment(e.share())).resolve(sanitizePath(e.path()));
+        // Collision backstop: sanitization is injective per character, but the file system is
+        // not - two archive entries differing only in case (or hitting a reserved-name edge)
+        // still land on one Windows path. First claim keeps it; later ones get a deterministic
+        // '~<hash>' suffix and a warning, never a silent overwrite.
+        target = resolveTargetCollision(target, archivePath, targetOwners, agg);
+        targetOwners.putIfAbsent(targetKey(target), archivePath);
         // Already extracted by an earlier run? Checked BEFORE the live copy on purpose: this is a
         // cheap local stat, and on a restarted run it avoids a slow SMB stat (and possibly a byte
         // scan) for files that are already done. Restarts are idempotent: an existing file with
@@ -492,7 +530,7 @@ public final class RestoreDeltas {
         // actually committed, so versions whose every candidate got deduped leave no empty dirs.
         Path staging = opts.out().resolve(".staging");
         Files.createDirectories(staging);
-        Path staged = staging.resolve(archivePath.replace('/', '_') + ".part");
+        Path staged = staging.resolve(sanitizePath(archivePath).replace('/', '_') + ".part");
         byte[] hash;
         try (OutputStream raw = Files.newOutputStream(staged);
              HashingOutputStream hos = new HashingOutputStream(raw)) {
@@ -618,13 +656,163 @@ public final class RestoreDeltas {
     }
 
     private static Path livePathFor(List<LiveMap> maps, String archivePath) {
+        // Sanitize for the same reason as output names: live dirs are Windows paths, and a raw
+        // '|' or '?' would throw on resolve. Prefix matching runs against the sanitized path,
+        // which is identical to the raw one for the clean prefixes used in practice.
+        String safe = sanitizePath(archivePath);
         for (LiveMap m : maps) {
-            Path p = m.livePath(archivePath);
+            Path p = m.livePath(safe);
             if (p != null) {
                 return p;
             }
         }
         return null;
+    }
+
+    // ------------------------------------------------------------------ name safety
+
+    /** Windows device names that cannot be file or directory names, in any case or extension. */
+    private static final Set<String> RESERVED_NAMES = Set.of(
+            "CON", "PRN", "AUX", "NUL",
+            "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+            "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9");
+
+    private static final char[] HEX = "0123456789ABCDEF".toCharArray();
+
+    /** True for characters Windows forbids in file names, plus C0/DEL control characters. */
+    private static boolean needsEscape(char c) {
+        return c < 0x20 || c == 0x7F || "<>:\"\\|?*".indexOf(c) >= 0;
+    }
+
+    /**
+     * Make one path segment safe for a Windows file system, deterministically and (modulo the
+     * documented edges) injectively, so two different archive names never silently collapse onto
+     * one output name:
+     *
+     * <ul>
+     *   <li>Characters Windows forbids ({@code < > : " \ | ? *}) and control characters become
+     *       {@code %XX}. {@code %} itself is escaped only when the segment contains at least one
+     *       such character - clean names (including names containing a literal {@code %}) pass
+     *       through byte-identical, so output from earlier runs stays compatible and is not
+     *       re-extracted under new names.</li>
+     *   <li>Reserved device names (CON, PRN, AUX, NUL, COM1-9, LPT1-9, case-insensitive, any
+     *       extension) get their first character escaped: {@code CON.mp4 -> %43ON.mp4}.</li>
+     *   <li>Trailing dots/spaces are escaped: Win32 silently strips them, so {@code foo.} and
+     *       {@code foo} would be the same file on disk while their string keys differ (which
+     *       would defeat the collision map below).</li>
+     * </ul>
+     *
+     * Known remaining edges (each caught loudly by the collision backstop
+     * {@link #resolveTargetCollision}, never silently): a literal {@code foo%2E} name and a
+     * trailing-dot {@code foo.} both sanitize to {@code foo%2E}; likewise a literal
+     * {@code %43ON.mp4} and the reserved {@code CON.mp4}. Case-only differences ({@code Same.txt}
+     * vs {@code same.txt}) are not a sanitization problem at all - no case-insensitive file
+     * system can hold both - and the backstop renames the loser.
+     */
+    static String sanitizeSegment(String seg) {
+        boolean dirty = false;
+        for (int i = 0; i < seg.length() && !dirty; i++) {
+            dirty = needsEscape(seg.charAt(i));
+        }
+        StringBuilder sb = new StringBuilder(seg.length() + 8);
+        for (int i = 0; i < seg.length(); i++) {
+            char c = seg.charAt(i);
+            if (needsEscape(c) || (c == '%' && dirty)) {
+                sb.append('%').append(HEX[(c >> 4) & 0xF]).append(HEX[c & 0xF]);
+            } else {
+                sb.append(c);
+            }
+        }
+        String out = sb.toString();
+        if (isReservedName(out)) {
+            char c = out.charAt(0);
+            out = "%" + HEX[(c >> 4) & 0xF] + HEX[c & 0xF] + out.substring(1);
+        }
+        // Win32 strips trailing dots/spaces; escape that run so the on-disk name matches the key.
+        int end = out.length();
+        while (end > 0 && (out.charAt(end - 1) == '.' || out.charAt(end - 1) == ' ')) {
+            end--;
+        }
+        if (end < out.length()) {
+            StringBuilder tail = new StringBuilder();
+            for (int i = end; i < out.length(); i++) {
+                char c = out.charAt(i);
+                tail.append('%').append(HEX[(c >> 4) & 0xF]).append(HEX[c & 0xF]);
+            }
+            out = out.substring(0, end) + tail;
+        }
+        return out;
+    }
+
+    /** Sanitize every segment of a '/'-separated archive path ({@code share/rel}). */
+    static String sanitizePath(String path) {
+        String[] parts = path.split("/", -1);
+        StringBuilder sb = new StringBuilder(path.length() + 8);
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) {
+                sb.append('/');
+            }
+            sb.append(sanitizeSegment(parts[i]));
+        }
+        return sb.toString();
+    }
+
+    /** True when the segment's stem (before the first dot, trailing dots/spaces stripped) is a
+     *  reserved device name - Windows reserves {@code CON} regardless of extension or case. */
+    private static boolean isReservedName(String seg) {
+        int dot = seg.indexOf('.');
+        String stem = dot < 0 ? seg : seg.substring(0, dot);
+        int end = stem.length();
+        while (end > 0 && (stem.charAt(end - 1) == '.' || stem.charAt(end - 1) == ' ')) {
+            end--;
+        }
+        stem = stem.substring(0, end);
+        return !stem.isEmpty() && RESERVED_NAMES.contains(stem.toUpperCase(Locale.ROOT));
+    }
+
+    /** Lowercased target path string: the collision key. Windows file systems are
+     *  case-insensitive; on case-sensitive ones this only over-detects (a suffix + warning),
+     *  which is the safe direction. */
+    private static String targetKey(Path target) {
+        return target.toString().toLowerCase(Locale.ROOT);
+    }
+
+    /**
+     * First entry to claim a target path keeps it; a later entry that would land on the same
+     * path gets a deterministic {@code ~<hash>} suffix (hash of its source archive path, so the
+     * choice is stable across re-runs - iteration order is not) and a warning naming both
+     * sources. Counted per version as collision-renamed.
+     */
+    private static Path resolveTargetCollision(Path target, String archivePath,
+                                               Map<String, String> owners, VersionAgg agg) {
+        String owner = owners.get(targetKey(target));
+        if (owner == null || owner.equals(archivePath)) {
+            return target;
+        }
+        agg.renamedCollision++;
+        String name = target.getFileName().toString();
+        int dot = name.lastIndexOf('.');
+        String base = dot > 0 ? name.substring(0, dot) : name;
+        String ext = dot > 0 ? name.substring(dot) : "";
+        String suffix = "~" + shortHash(archivePath);
+        Path candidate = target.resolveSibling(base + suffix + ext);
+        for (int n = 2; owners.containsKey(targetKey(candidate)); n++) {
+            candidate = target.resolveSibling(base + suffix + "-" + n + ext);
+        }
+        System.err.printf("warning: path collision (case-insensitive file system): %s and %s"
+                        + " - restoring the latter as %s%n",
+                owner, archivePath, candidate);
+        return candidate;
+    }
+
+    /** First 8 hex digits of the SHA-256 of a string - stable across runs, unlike map order. */
+    private static String shortHash(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(s.getBytes(StandardCharsets.UTF_8)), 0, 4);
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     private static String uniqueFolder(BackupVersion v, Set<String> used) {
@@ -646,6 +834,7 @@ public final class RestoreDeltas {
         int skippedLive;
         int skippedSelfDup;
         int skippedExisting;
+        int renamedCollision;
         int skippedUnsupported;
         int skippedCorrupt;
         long bytes;

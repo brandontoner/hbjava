@@ -411,4 +411,124 @@ class RestoreDeltasTest {
         assertFalse(Files.exists(tsDir.resolve("db_staging/cfg/config.dss")),
                 "the undecodable dedup entry must not produce a file");
     }
+
+    @Test
+    void sanitizeSegmentEscapesWindowsIllegalNames() {
+        // The real crash: "Clue Crew? Nancy Drew? Shadow At Water's Edge (01|15|2020).mp4"
+        // threw InvalidPathException on resolve - every Windows-illegal char must be escaped.
+        assertEquals("Clue Crew%3F Nancy Drew%3F Shadow At Water's Edge (01%7C15%7C2020).mp4",
+                RestoreDeltas.sanitizeSegment(
+                        "Clue Crew? Nancy Drew? Shadow At Water's Edge (01|15|2020).mp4"));
+        // every illegal char, one at a time
+        assertEquals("a%3Cb%3Ec%3Ad%22e%5Cf%7Cg%3Fh%2Ai",
+                RestoreDeltas.sanitizeSegment("a<b>c:d\"e\\f|g?h*i"));
+        // control characters (tab, newline, DEL)
+        assertEquals("tab%09here%0Anow%7F", RestoreDeltas.sanitizeSegment("tab\there\nnow\u007F"));
+        // clean names pass through byte-identical - including a literal '%' - so output from
+        // earlier runs is never renamed out from under an already-exists skip
+        assertEquals("Die Hard (1988).4k.mkv", RestoreDeltas.sanitizeSegment("Die Hard (1988).4k.mkv"));
+        assertEquals("report 2024.pdf", RestoreDeltas.sanitizeSegment("report 2024.pdf"));
+        assertEquals("файл.txt", RestoreDeltas.sanitizeSegment("файл.txt"));
+        assertEquals("100%done.txt", RestoreDeltas.sanitizeSegment("100%done.txt"));
+        // '%' IS escaped when the segment is dirty (so %25 never decodes into an illegal char)
+        assertEquals("a%7Cb%25c", RestoreDeltas.sanitizeSegment("a|b%c"));
+        // trailing dots/spaces: Win32 silently strips them, so they must be escaped to keep
+        // the on-disk name equal to the collision-map key
+        assertEquals("foo%2E", RestoreDeltas.sanitizeSegment("foo."));
+        assertEquals("foo%20", RestoreDeltas.sanitizeSegment("foo "));
+        assertEquals("foo%2E%20", RestoreDeltas.sanitizeSegment("foo. "));
+        // reserved device names (any case, any extension) get their first char escaped;
+        // names that merely start with one are untouched
+        assertEquals("%43ON.mp4", RestoreDeltas.sanitizeSegment("CON.mp4"));
+        assertEquals("%63on.txt", RestoreDeltas.sanitizeSegment("con.txt"));
+        assertEquals("%4EUL", RestoreDeltas.sanitizeSegment("NUL"));
+        assertEquals("%43OM1", RestoreDeltas.sanitizeSegment("COM1"));
+        assertEquals("%4CPT9.log", RestoreDeltas.sanitizeSegment("LPT9.log"));
+        assertEquals("CONSOLE.txt", RestoreDeltas.sanitizeSegment("CONSOLE.txt"));
+        assertEquals("AUX2.txt", RestoreDeltas.sanitizeSegment("AUX2.txt"));
+        // sanitizePath handles the '/'-separated archive path segment by segment
+        assertEquals("a/b%7Cc%3Fd/e.txt", RestoreDeltas.sanitizePath("a/b|c?d/e.txt"));
+    }
+
+    @Test
+    void extractsWindowsIllegalNamesSanitized(@TempDir Path tmp) throws Exception {
+        // Regression for InvalidPathException: Illegal char <|> - the real archive stores names
+        // Windows cannot (the NAS is Linux); they must extract under escaped names, not crash.
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "weird|name?.mp4", List.of(b("OK1")),
+                        "sub/dir:colon.txt", List.of(b("OK2")),
+                        "CON.txt", List.of(b("OK3"))))));
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false));
+        Path tsDir = out.resolve(folder(T1));
+        assertEquals("OK1", Files.readString(tsDir.resolve("db_staging/weird%7Cname%3F.mp4")));
+        assertEquals("OK2", Files.readString(tsDir.resolve("db_staging/sub/dir%3Acolon.txt")));
+        assertEquals("OK3", Files.readString(tsDir.resolve("db_staging/%43ON.txt")));
+        assertEquals(3, r.versions().get(0).extracted());
+        assertEquals(0, r.totalRenamedCollisions());
+
+        // Determinism: a re-run must map the same archive path to the same output path, so the
+        // already-exists skip (size-only) recognises them instead of re-extracting.
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false));
+        assertEquals(0, r2.totalExtracted(), "re-run must find the sanitized names already there");
+        assertEquals(3, r2.totalSkippedExisting());
+    }
+
+    @Test
+    void caseCollisionsAreRenamedNotOverwritten(@TempDir Path tmp) throws Exception {
+        // Sanitization is injective per character, but NTFS is not case-sensitive: Same.txt and
+        // same.txt cannot coexist. The second one must get a deterministic '~<hash>' name and a
+        // warning naming both sources - never a silent overwrite of the first.
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "Same.txt", List.of(b("AAA")),
+                        "same.txt", List.of(b("BBB"))))));
+        Path out = tmp.resolve("out");
+        java.io.PrintStream realErr = System.err;
+        java.io.ByteArrayOutputStream errBuf = new java.io.ByteArrayOutputStream();
+        RestoreDeltas.Result r;
+        try {
+            System.setErr(new java.io.PrintStream(errBuf, true));
+            r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                    out, List.of(), null, null, false, false, true, false));
+        } finally {
+            System.setErr(realErr);
+        }
+        Path shareDir = out.resolve(folder(T1)).resolve("db_staging");
+        List<Path> files;
+        try (var s = Files.list(shareDir)) {
+            files = s.toList();
+        }
+        assertEquals(2, files.size(), "both files must exist, under distinct names");
+        List<String> names = files.stream().map(p -> p.getFileName().toString()).sorted().toList();
+        long renamed = names.stream().filter(n -> n.contains("~")).count();
+        assertEquals(1, renamed, "exactly one file gets the collision suffix: " + names);
+        // the winner keeps its original (clean) name; the loser gets base~<8 hex chars>.txt
+        String kept = names.stream().filter(n -> !n.contains("~")).findFirst().orElseThrow();
+        assertTrue(kept.equalsIgnoreCase("same.txt"), "winner must keep the original name: " + names);
+        String loser = names.stream().filter(n -> n.contains("~")).findFirst().orElseThrow();
+        assertTrue(loser.matches("(?i)^same~[0-9a-f]{8}\\.txt$"),
+                "loser must be same~<sha256-8>.txt, got: " + loser);
+        // both contents must be present - nothing was overwritten
+        List<String> contents = files.stream().sorted()
+                .map(p -> {
+                    try {
+                        return Files.readString(p);
+                    } catch (java.io.IOException e) {
+                        throw new RuntimeException(e);
+                    }
+                })
+                .sorted().toList();
+        assertEquals(List.of("AAA", "BBB"), contents);
+        assertEquals(2, r.versions().get(0).extracted());
+        assertEquals(1, r.versions().get(0).renamedCollision());
+        assertEquals(1, r.totalRenamedCollisions());
+        String warned = errBuf.toString(StandardCharsets.UTF_8);
+        assertTrue(warned.contains("path collision"), "collision must be warned about: " + warned);
+        assertTrue(warned.contains("Same.txt") && warned.contains("same.txt"),
+                "warning must name both sources: " + warned);
+    }
 }

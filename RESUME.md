@@ -55,6 +55,10 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   `Files.move(REPLACE_EXISTING)` only after the hash is known; timestamp folders are created
   at first commit, so fully-deduped versions leave no empty dirs. Proven in the field: a
   crashed run left 148 complete files and zero `.part` strays.
+- **Name safety**: Windows-illegal characters in archive names (`|`, `?`, control chars — the
+  NAS is Linux) are percent-escaped per segment, deterministically; clean names pass through
+  byte-identical. Entries that still collide on a case-insensitive file system (case-only
+  differences) get a `~<sha256-8>` suffix + warning, counted `COLLISION-RENAMED` (see pitfalls).
 - **Version pinning**: uses the new `HyperBackup.entries(share, versionId)` overload (reads a
   specific version's DB without mutating the selected-version state).
 - Known behaviour: versions with status != `Complete` are skipped (warning) unless
@@ -251,6 +255,18 @@ missing-archive errors, `parseMoment` intervals.
   wrong/missing file; the set can only shrink, so it can never cause a false skip). If duplicates
   ever matter, persist a hash manifest (append on commit, stat-verify on load) — do NOT resurrect
   the rescan. Regression: `RestoreDeltasTest.restartTrustsExistingOutputWithoutRescanning`.
+- **The NAS stores Windows-illegal file names; `Path.resolve` throws on them.** Real example:
+  `Clue Crew? Nancy Drew? Shadow At Water's Edge (01|15|2020).mp4` killed a run with
+  `InvalidPathException: Illegal char <|>` (user-reported, 2026-12-14). `RestoreDeltas` now
+  percent-escapes `<>:"\|?*` + control chars per segment (`sanitizeSegment`), deterministically;
+  `%` is escaped only in dirty segments so clean names (and earlier runs' output) stay
+  byte-identical; reserved device names and trailing dots/spaces (Win32 strips them silently) are
+  escaped too. Sanitization alone is NOT enough for the user's bijection requirement:
+  case-insensitive file systems still collapse `Same.txt`/`same.txt`, so a per-run owner map
+  renames the loser to `~<sha256-8>` and warns (counted `COLLISION-RENAMED`). Don't "simplify"
+  to a naive replace-to-`_` scheme — that is not injective (`a?b` and `a|b` would collide).
+  Regressions: `RestoreDeltasTest.sanitizeSegmentEscapesWindowsIllegalNames`,
+  `extractsWindowsIllegalNamesSanitized`, `caseCollisionsAreRenamedNotOverwritten`.
 
 ## Format quick reference
 
