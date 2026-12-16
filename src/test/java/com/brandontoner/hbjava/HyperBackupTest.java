@@ -275,6 +275,48 @@ class HyperBackupTest {
         }
     }
 
+    @Test
+    void shardsInSubdirectoriesArePartOfTheFamily() throws Exception {
+        Path fam = tmp.resolve("fanout.index");
+        Files.createDirectories(fam);
+        byte[] body0 = new byte[Fs.SHARD_SIZE - 64];
+        Arrays.fill(body0, (byte) 0xAA);
+        Files.write(fam.resolve("0.idx"),
+                ByteBufferHelper.concat(ByteBufferHelper.hdr(0, 56, Fs.SHARD_SIZE), body0));
+        // Overflow fan-out: once a family passes 4095 shards, Synology moves the rest into
+        // subdirectories (a real archive's chunk_index/1/ holds shards 4096+). Also exercise
+        // generation resolution ACROSS levels: stale top-level copy is gen 9, subdir copy gen 731.
+        Files.write(fam.resolve("4096.idx.9"), bytes("stale top-level copy"));
+        Files.createDirectories(fam.resolve("1"));
+        byte[] bodyHigh = bytes("high-shard data in subdirectory");
+        Files.write(fam.resolve("1").resolve("4096.idx.731"), bodyHigh);
+        // Sidecar junk in a subdirectory must be ignored like anywhere else.
+        Files.createDirectories(fam.resolve("@eaDir"));
+        Files.writeString(fam.resolve("@eaDir").resolve("._4096.idx.731"), "junk");
+
+        try (ShardFamily sf = new ShardFamily(fam)) {
+            assertEquals(56, sf.recordSize);
+            assertArrayEquals(body0, sf.read(64, body0.length));
+            // Shard 4096 is addressable at 4096 * SHARD_SIZE despite living in a subdirectory,
+            // and the higher generation wins over the shallower stale copy.
+            assertArrayEquals(bodyHigh, sf.read(4096L * Fs.SHARD_SIZE, bodyHigh.length));
+            // The gap between shard 0 and shard 4096 still reads short, never neighbour bytes.
+            assertEquals(0, sf.read(Fs.SHARD_SIZE, 64).length);
+            assertEquals(4096L * Fs.SHARD_SIZE + bodyHigh.length, sf.total());
+        }
+    }
+
+    @Test
+    void sameShardAtSameGenerationInTwoPlacesFails() throws Exception {
+        Path fam = tmp.resolve("dup.index");
+        Files.createDirectories(fam);
+        Files.createDirectories(fam.resolve("1"));
+        Files.write(fam.resolve("0.idx"),
+                ByteBufferHelper.concat(ByteBufferHelper.hdr(0, 56, Fs.SHARD_SIZE), new byte[64]));
+        Files.write(fam.resolve("1").resolve("0.idx"), new byte[64]);
+        assertThrows(HbkException.class, () -> new ShardFamily(fam));
+    }
+
     // ------------------------------------------------------------------ failures
 
     @Test

@@ -1,7 +1,8 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-14 (whole-file dedup guard,
-lazy live cache, restart observability, MD5-fallback chunk recovery, no-rescan re-runs).
+Read this first when starting a new chat. Last updated: 2026-12-15 (shard fan-out fix: index
+families past 4095 shards live in subdirectories; failure observability; MD5-fallback chunk
+recovery; no-rescan re-runs).
 
 ## What this is
 
@@ -21,8 +22,12 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 36/36 pass (16 `HyperBackupTest` + 1 `MainTest` + 19 `RestoreDeltasTest`).
-Committed through the failure-observability pass (dangling `file_chunk` shard pointers are
+`./gradlew test` → 38/38 pass (18 `HyperBackupTest` + 1 `MainTest` + 19 `RestoreDeltasTest`).
+Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
+4095 shards fan their overflow into `<family>/<n>/`, so the old flat scan read every chunk key
+≥ 4096 × 8 MiB as corrupt — the user's version-515 `short chunk_index record` cluster; verified
+on the real archive, the reported file now extracts MD5-clean) and before that the
+failure-observability pass (dangling `file_chunk` shard pointers are
 `CorruptDataException` naming the record + raw pointer + shard ids present, so `--on-corrupt`
 covers them; `processFile` wraps *any* I/O failure with version+file context; the CLI tees
 stdout/stderr into `<out>/hbjava.log`; before that, `00c5706`: UUID staging names + over-long
@@ -70,7 +75,8 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   never user-visible, always within every limit) — the old flattened-path name blew past the
   255-per-component cap on a real `.gradle/caches` transforms path (267 chars flattened).
 - **Failure observability**: damage-class errors (CRC mismatch, MD5 mismatch, truncated record,
-  size mismatch, dangling `file_chunk` shard pointer) are all `CorruptDataException`, so
+  size mismatch, dangling `file_chunk` shard pointer, short `chunk_index` record — now naming
+  the shard id + stream total) are all `CorruptDataException`, so
   `processFile`'s policy-aware catch sees them — FAIL aborts naming version+file, SKIP counts
   and carries on. The dangling-shard error names the `ovf`, the raw pointer it held, and the
   shard ids the archive has. Any *other* I/O failure during a file write is wrapped with
@@ -124,6 +130,17 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   virtual_file pointer references a shard the archive never had (zeroed/damaged record, or a
   writer hbjava misreads). Which file/version is unknown until the next run — the enriched
   error now names it. `--on-corrupt skip` carries past it.
+- **`Pool/chunk_index` fans out into a subdirectory (2026-12-15).** Shards 0..4095 sit flat —
+  with ~68 genuinely-missing ids (gaps: 3111, 3121, 3343-3383, 3450, 3945-4038, …); shards
+  4096..5445 live in `Pool/chunk_index/1/` (per-shard generations vary: `4096.idx.731`,
+  `5170.idx.765`, …). Logical total = 5445 × 8 MiB + tail ≈ 45.7 GB (physical ≈ 42 GiB);
+  `bucketID.counter` = 393,431. `virtual_file.index` (2048 shards) and `file_chunk1..8.index`
+  (~600-674 shards each) stay flat. This — not archive damage — caused the version-515
+  `CORRUPT (skipped) … short chunk_index record at 43374386448` cluster: the key → shard 5170
+  (in `1/`), a valid indirect record (mode `0x01`) citing 31,258,260,282 → shard 3726 (flat).
+  homes@515 has 1,558,305 entries; a 20k-file scan found 2 more affected files
+  (`BRANDON-PC/Configuration/Catalog{1,2}.edb`, first key shard 5171). hbkit shares the
+  blind spot (`os.listdir`, `archive.py` ~line 214) — unfixed there.
 
 ### Public API (`com.brandontoner.hbjava`)
 
@@ -145,7 +162,7 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
 |---|---|
 | `HyperBackup` | facade: open, versions, shares, walk, extract; layout discovery |
 | `ChunkReader` | the read chain: virtual_file → file_chunk → chunk_index → bucket index → bucket payload; LRU bucket cache; CRC32 + MD5 verification; MD5-fallback recovery of CRC-field-damaged chunks |
-| `ShardFamily` | `<N>.idx[.gen]` shard dirs concatenated into one logical stream; 64-byte header on shard 0; records start at offset 64; gap-safe reads |
+| `ShardFamily` | `<N>.idx[.gen]` shard dirs concatenated into one logical stream; 64-byte header on shard 0; records start at offset 64; gap-safe reads; walks subdirectory fan-out (shards ≥ 4096) |
 | `Codecs` | LZ4 block / zlib / stored decoding, MD5-verified; candidate order mirrors hbkit |
 | `EntryTree` | per-version `Config/@Share/<share>/<vid>.db` tree reader (`version_list`, `name_id_v2`/`pname_id_v2`); sidecar pruning; `NameDecryptor` hook for Phase 2 |
 | `Fs` | generation resolution, AppleDouble/sidecar filters, archive detection, `SHARD_SIZE` |
@@ -241,6 +258,17 @@ missing-archive errors, `parseMoment` intervals.
   `error: no file_chunk0.index in archive` and nothing else. Damage-class errors must be
   `CorruptDataException`; non-damage I/O errors get an explicit context-wrapping catch in
   `processFile`. Same lesson: log the record, not just the symptom.
+- **Index families fan out into subdirectories past 4095 shards — never assume flat.** Real
+  example (user-reported, 2026-12-15): `Pool/chunk_index/1/` holds shards 4096..5445 while
+  0..4095 stay flat; `ShardFamily`'s `Files.list` scan never saw them, so every chunk key
+  ≥ 4096 × 8 MiB read as past the stream end → `short chunk_index record` → healthy official
+  backups reported CORRUPT in bulk (the user's suspicion of an hbjava bug was right; FORMAT.md
+  and hbkit don't document the fan-out either). Fix: walk the tree at any depth; a shard's
+  logical offset is always `id * SHARD_SIZE` wherever its file lives (gap-preserving mapping
+  re-confirmed: the dense-concatenation alternative puts the same key at shard 5238, whose
+  bytes are garbage). Same id at the same generation in two places = ambiguous → throw.
+  Regressions: `HyperBackupTest.shardsInSubdirectoriesArePartOfTheFamily`,
+  `sameShardAtSameGenerationInTwoPlacesFails`.
 - **`Arrays.equals(a, aFrom, aTo, b, bFrom, bTo)` ranges are independent half-open spans** —
   RestoreDeltas' live comparator first shipped as `(buf, 0, got, b, off, got)`, reusing `got`
   as the END of both spans. That only works while `off == 0` (files < 64 KiB, one loop
@@ -322,4 +350,6 @@ i64 keys → each key = offset into `Pool/chunk_index` (29-byte records; `u8 mod
 `u32 offset`, `u32 uncomp_len`, `md5[16]` of decompressed, `u32 crc32` of `record[0:28]`) →
 `.bucket` @ offset, `comp_len` bytes → LZ4 block (zlib fallback; type 0 = stored).
 All integers big-endian. Generation suffixes `.n` resolve to the highest. Index shards are 8 MiB
-concatenated; records may straddle shard boundaries; only shard 0 has the 64-byte header.
+concatenated (a shard's logical offset is `id × 8 MiB`; families past 4095 shards fan overflow
+into subdirectories, e.g. `chunk_index/1/`); records may straddle shard boundaries; only shard 0
+has the 64-byte header.

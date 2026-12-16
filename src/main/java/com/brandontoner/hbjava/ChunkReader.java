@@ -147,7 +147,10 @@ final class ChunkReader implements Closeable {
         int n = chunkIndex.recordSize;
         byte[] r = chunkIndex.read(key, n);
         if (r.length < Math.min(n, 9)) {
-            throw new CorruptDataException("short chunk_index record at " + key);
+            throw new CorruptDataException("short chunk_index record at " + key
+                    + " (shard " + (key / Fs.SHARD_SIZE) + " of " + chunkIndex.total()
+                    + " bytes" + (depth > 0 ? ", via " + depth + " indirect link(s)" : "")
+                    + "; that shard is missing from the archive or the key is damaged)");
         }
         if (n == 16) {
             // older archives: {i32 bucket_id, i32 offset} directly

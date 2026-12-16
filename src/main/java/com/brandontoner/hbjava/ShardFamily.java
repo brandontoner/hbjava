@@ -25,6 +25,12 @@ import java.util.stream.Stream;
  * need not be contiguous: a missing shard leaves a gap, and reads that fall in a gap return short
  * rather than silently reading the neighbouring shard's bytes.
  *
+ * <p>Shards may also live in <em>subdirectories</em> of the family directory: once a family passes
+ * 4095 shards, Synology fans the overflow into subdirectories (a real archive's
+ * {@code Pool/chunk_index/1/} holds shards 4096..5445 while 0..4095 stay flat). The shard scan
+ * therefore walks the whole tree and matches {@code <N>.idx[.<gen>]} at any depth; a shard's
+ * logical offset is always {@code id * SHARD_SIZE} no matter where its file lives.
+ *
  * <p>Not thread-safe; one instance is used by one {@link HyperBackup} on one thread.
  */
 final class ShardFamily implements Closeable {
@@ -66,11 +72,15 @@ final class ShardFamily implements Closeable {
     ShardFamily(Path dir) throws IOException {
         this.dir = dir;
 
-        // Resolve the highest generation per shard id, skipping AppleDouble junk.
+        // Resolve the highest generation per shard id, skipping AppleDouble junk. Walk the whole
+        // tree: families past 4095 shards fan their overflow into subdirectories (see class doc).
         Map<Integer, Path> byId = new HashMap<>();
         Map<Integer, Integer> genOf = new HashMap<>();
-        try (Stream<Path> s = Files.list(dir)) {
+        try (Stream<Path> s = Files.walk(dir)) {
             for (Path p : (Iterable<Path>) s::iterator) {
+                if (Files.isDirectory(p)) {
+                    continue;
+                }
                 String name = p.getFileName().toString();
                 if (Fs.isAppleDouble(name)) {
                     continue;
@@ -85,6 +95,9 @@ final class ShardFamily implements Closeable {
                 if (have == null || gen > have) {
                     genOf.put(id, gen);
                     byId.put(id, p);
+                } else if (have == gen && !byId.get(id).equals(p)) {
+                    throw new HbkException("shard " + id + " appears at generation " + gen
+                            + " in two places under " + dir + ": " + byId.get(id) + " and " + p);
                 }
             }
         }
