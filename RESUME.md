@@ -1,8 +1,9 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-16 (ACTIVE investigation:
-version-495 `295.mkv` NoSuchFileException — see the section below; the shard fan-out fix
-shipped as `1f00518`, 38/38 green, verified on the real archive).
+Read this first when starting a new chat. Last updated: 2026-12-16 (version-495 `295.mkv`
+NoSuchFileException investigation **RESOLVED** — root cause: zeroed tail of
+`Config/file_chunk5.index/340.idx.731`; the file is fully recoverable, see the section below.
+Shard fan-out fix shipped as `1f00518`, 38/38 green, verified on the real archive).
 
 ## What this is
 
@@ -34,7 +35,7 @@ stdout/stderr into `<out>/hbjava.log`; before that, `00c5706`: UUID staging name
 target skip, `4b04af9`: illegal-name sanitization, `50c5b29`: re-runs trust existing output,
 `10af86b`: whole-file dedup guard).
 
-## ACTIVE investigation: version-495 `295.mkv` — NoSuchFileException (opened 2026-12-16)
+## RESOLVED investigation: version-495 `295.mkv` — NoSuchFileException (opened + closed 2026-12-16)
 
 **Symptom** (user-reported during a re-run after the fan-out fix, `--on-corrupt` at its default
 FAIL):
@@ -59,47 +60,49 @@ families: `chunk_index` total 45,677,350,514 / 29-B records; `virtual_file` tota
 24,215,513,064 / 56-B records. `homes@495` has 1,559,577 entries. The target file is
 1,152,506,323 B (ovf 11,538,371,888) ≈ 4,400 chunks — so the anomaly is deeper than key 64.
 
-**Where it left off:** `build/probe-src/Probe495b.java` is written but **has not been run yet**
-(probes 515/495/495b all live in `build/probe-src/`, untracked — `build/` is gitignored).
-Probe495b walks up to 6,000 keys, replicates `resolveChunk` (direct + indirect chase, depth ≤
-16), flags SHORT records, `bid < 0`, `bid ≥ 393,431`, or a missing bucket dir, and on the FIRST
-anomaly dumps: the record hex, ci shard + in-shard offset, the ±2 neighbor records, shard-file
-sizes for ciShard−1..+1, and the 12 surrounding chunk-list keys.
+**RESOLVED — root cause: archive data damage, not an hbjava bug.** `295.mkv`'s chunk-key list
+lives in `Config/file_chunk5.index` — a **sharded directory** (600 shard files, ids 0..636, 8 MiB
+each; shard 0 is `0.idx.1125`, the rest carry per-shard generations, e.g. shard 340 = `340.idx.731`).
+The vf pointer `0x50000aa763338` = `(file_chunk_id 5 << 48) | 2,859,873,080` → key list at shard
+**340** @ in-shard 7,746,360; the list is 140,590 BE-i64 keys (avg chunk 8,197 B for the
+1,152,506,323 B file — chunks are ~4–10 KB variable, NOT 256 KiB).
 
-### Next steps
+**The damage:** `Config/file_chunk5.index/340.idx.731` is full-size (8,388,608 B) but its **last
+3,723 bytes are zero** (non-zero data ends at byte 8,384,885). That zeroed tail is exactly keys
+[79815..80280] of this file's list (466 keys): key[79815] lost its low 3 bytes (`36 9c 10` →
+`00 00 00`), so it decodes as 34,544,287,744 = 4118 × 8 MiB → garbage bid 32,543,220 →
+`Pool/0/15890` → the reported NoSuchFileException. Keys [79816..80280] are fully zero. Keys
+[0..79814] and [80281..140589] are intact; shard 341 resumes cleanly at offset 0. A contiguous
+zeroed tail ending exactly at a shard boundary = truncated/zero-padded write or bad-sector read —
+most likely a **copy artifact** in the E:\ copy (the NAS original is not ruled out without
+re-checking it).
 
-1. **Run Probe495b** (no args needed — defaults: archive `E:/brandontoner-backup/brandon-nas_1.hbk`,
-   needle `Transcode/Downloads/295/295.mkv`, version 495):
+**The file is fully recoverable — verified 466/466.** The key list is contiguous (+29 B per ci
+record) across the damage: every true key is `34,547,866,640 + (n−79815)×29`, and each reconstructs
+to a valid ci record decoding to `(bid 360196, boff 117,056 + (n−79815)×32)` — exactly the
+bucket-index slots the intact neighbours bracket as a gap (key[79814] boff 117,024 → key[80281]
+boff 131,968 = 466 slots × 32 B). The Pool payload (bucket 360196) is untouched; nothing is truly
+lost. (A whole-list grid walk confirmed: 300k keys scanned, only this one damaged region; keys
+≥ 140,590 are past the list end, i.e. other archive data.)
 
-   ```bash
-   cd /c/Users/brand/IdeaProjects/hbjava && export JAVA_HOME="C:\Users\brand\.jdks\openjdk-27.0.1.1"
-   SQLITE=$(cygpath -w "$(find ~/.gradle/caches/modules-2/files-2.1 -name 'sqlite-jdbc-3.55.0.0.jar' | head -1)")
-   LZ4=$(cygpath -w "$(find ~/.gradle/caches/modules-2/files-2.1 -name 'lz4-java-1.16.0.jar' | head -1)")
-   CP="build/classes/java/main;$SQLITE;$LZ4"
-   javac -cp "$CP" -d build/probe-src/out build/probe-src/Probe495b.java
-   java --enable-native-access=ALL-UNNAMED -cp "build/probe-src/out;$CP" com.brandontoner.hbjava.Probe495b
-   ```
+### How to fix (user's call)
 
-   Native `java` needs Windows-style paths (`cygpath -w`, never `/c/...`); `build/classes`
-   already contains the fan-out fix.
+1. **Re-copy `Config/file_chunk5.index/340.idx.731` (or the whole archive) from the NAS** — if the
+   NAS original is intact this is the cleanest fix. Do this first.
+2. **Repair in place:** write the 466 reconstructed keys (3,728 B) at offset 8,384,880 of
+   `340.idx.731` (back the shard up first). Values verified 466/466; the region is zero garbage
+   today, so writing correct keys can only help.
+3. **hbjava hardening (optional, separate):** a decoded `bid ≥ bucketID.counter` (or `bid >> 11`
+   past the last bucket dir) is data damage and should throw `CorruptDataException` (named,
+   skippable). Today it falls through to `Files.list` → bare `NoSuchFileException`, which
+   `processFile` wraps but keeps **fatal even under `--on-corrupt skip`** — the user can't skip
+   past this file. Same trap as the "bare HbkException escapes processFile" pitfall below.
 
-2. **Read the first-anomaly dump** and decide which hop produced the garbage bid:
-   - neighbors healthy, one garbage record ⇒ local archive damage (torn/zeroed record);
-   - neighbors garbage too, or shard sizes look wrong ⇒ offset drift, or a shard hbjava
-     misreads (record size ≠ 29 on that shard, generation resolution, another fan-out wrinkle);
-   - SHORT record ⇒ a genuinely missing shard/gap id (the enriched `short chunk_index record`
-     error already names shard id + stream total for those).
-
-3. **Fix or classify:**
-   - decoder bug ⇒ fix + regression test (mirror the fan-out fix's style);
-   - genuine damage ⇒ throw a `CorruptDataException` naming version/file/key/record hex so
-     `--on-corrupt skip` carries past it. Today the bare `NoSuchFileException` from
-     `Fs.resolveGeneration` stays fatal — same trap as the "bare HbkException escapes
-     processFile" pitfall below.
-
-4. **Re-run the restore** (version 495 first via `--from/--to`, then the whole archive) and
-   confirm no further NoSuchFileException-class failures; re-runs trust existing output, so
-   this is cheap. Update this file + commit.
+**Probe notes:** `build/probe-src/Probe495d.java` (payload-driven walk reproducing `extract()`'s
+stop + reader-identical `ByteBuffer.wrap(idx, boff, 4).getInt()` record reads) located the failing
+key at index 79,815. Always run probes with `-Xmx3g` (uncapped → JVM commit-memory exhaustion,
+errno 1455; the box runs `7zG`/`llama-server`). `javac`/`java` are not on PATH — use
+`"$JAVA_HOME/bin/javac"`.
 
 ## RestoreDeltas (delta-restore CLI)
 
@@ -251,7 +254,9 @@ missing-archive errors, `parseMoment` intervals.
 
 ## Known gaps / next steps (in rough priority order)
 
-**The ACTIVE investigation above takes precedence over everything listed here.**
+**The version-495 investigation above is RESOLVED** (archive data damage, file recoverable) — its
+"How to fix" options (re-copy from NAS, or in-place shard repair) are the current top priority.
+The items below are the backlog.
 
 1. **Phase 2: client-side encryption.** Scheme is fully documented in `hbkit/src/hbkit/crypto.py`
    and `FORMAT.md` §7: Argon2i-derived task key, libsodium sealed boxes (`vkey.db`), per-version
