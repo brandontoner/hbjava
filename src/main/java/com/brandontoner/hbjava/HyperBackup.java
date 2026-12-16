@@ -506,7 +506,8 @@ public final class HyperBackup implements Closeable {
      * Extract one file's contents into {@code out}, verifying every chunk (CRC32 + MD5).
      * The stream is not closed by this method.
      *
-     * @throws CorruptDataException if any chunk fails verification or the rebuilt size differs
+     * @throws CorruptDataException if any chunk fails verification, the rebuilt size differs,
+     *     or a chunk-list pointer references a file_chunk shard the archive does not have
      */
     public void extract(ArchiveEntry entry, OutputStream out) throws IOException {
         extract(entry, out, true);

@@ -54,6 +54,16 @@ gradlew restore --args="--out E:\restored --live homes/brandon=Z:\ mybackup.hbk"
   even when the index-record CRC32 is bad — corruption confined to the CRC field (a torn write) is
   **recovered**, not failed, and the run ends with a `recovered N chunk(s)` note. Only chunks whose
   MD5 also fails are treated as corrupt.
+- **Dangling chunk pointers**: a file whose chunk list points at a `file_chunk<N>.index` shard
+  the archive doesn't have is archive damage, reported as corrupt — the error names the record
+  (`ovf`), the raw 64-bit pointer it held, and the shard ids the archive *does* have, so the
+  failure is diagnosable from the log alone. `--on-corrupt skip` covers it like any other
+  checksum failure. Any *other* failure while writing a file (shard read, staging write) is
+  wrapped with version + file context too — no more bare `error:` lines with no idea which file
+  triggered them.
+- **Run log**: the CLI tees everything it prints — progress, warnings, errors, stack traces —
+  into `<out>/hbjava.log` (appending; one banner per run with the exact args). A failed or
+  restarted run is diagnosable after the fact, not just while someone watches the terminal.
 - Whole-file dedup entries (`off_virtual_file < 0` — content stored whole in `Pool/file_pool`)
   are **not decodable yet**: each is warned about by name (with its `off_virtual_file` value),
   counted, and reported as `unsupported-skipped` in the totals. The run continues — one

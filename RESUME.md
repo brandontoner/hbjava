@@ -21,11 +21,13 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 33/33 pass (15 `HyperBackupTest` + 1 `MainTest` + 17 `RestoreDeltasTest`).
-Committed through the Windows path-length fix (UUID staging names; over-long targets skipped
-with `TOO-LONG=n` counts instead of aborting; before that, `4b04af9`: Windows-illegal-name
-sanitization with a collision-rename backstop, `50c5b29`: re-runs trust existing output on
-size alone, `10af86b`: whole-file dedup guard, skip any `ovf < 0` instead of aborting).
+`./gradlew test` → 36/36 pass (16 `HyperBackupTest` + 1 `MainTest` + 19 `RestoreDeltasTest`).
+Committed through the failure-observability pass (dangling `file_chunk` shard pointers are
+`CorruptDataException` naming the record + raw pointer + shard ids present, so `--on-corrupt`
+covers them; `processFile` wraps *any* I/O failure with version+file context; the CLI tees
+stdout/stderr into `<out>/hbjava.log`; before that, `00c5706`: UUID staging names + over-long
+target skip, `4b04af9`: illegal-name sanitization, `50c5b29`: re-runs trust existing output,
+`10af86b`: whole-file dedup guard).
 
 ## RestoreDeltas (delta-restore CLI)
 
@@ -67,6 +69,13 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   `too-long-skipped`, and skipped; the run carries on. Staging names are bare UUIDs (scratch,
   never user-visible, always within every limit) — the old flattened-path name blew past the
   255-per-component cap on a real `.gradle/caches` transforms path (267 chars flattened).
+- **Failure observability**: damage-class errors (CRC mismatch, MD5 mismatch, truncated record,
+  size mismatch, dangling `file_chunk` shard pointer) are all `CorruptDataException`, so
+  `processFile`'s policy-aware catch sees them — FAIL aborts naming version+file, SKIP counts
+  and carries on. The dangling-shard error names the `ovf`, the raw pointer it held, and the
+  shard ids the archive has. Any *other* I/O failure during a file write is wrapped with
+  version+file context too (stays fatal — environmental, not damage). The CLI tees
+  stdout/stderr into `<out>/hbjava.log` (append; banner with exact args per run).
 - **Version pinning**: uses the new `HyperBackup.entries(share, versionId)` overload (reads a
   specific version's DB without mutating the selected-version state).
 - Known behaviour: versions with status != `Complete` are skipped (warning) unless
@@ -110,6 +119,11 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
   46 blobs + `file_pool_map.db` (46 rows). `docker` (4 rows) and `homes` (1,722,160 rows at v692)
   have zero negative-ovf rows: user data is entirely chunked, so skipping file_pool entries loses
   only Synology app config, never user files.
+- **`Config/` has `file_chunk1.index` … `file_chunk8.index` — no shard 0** (verified
+  2026-12-15). A real-archive restore hit `no file_chunk0.index in archive`: some entry's
+  virtual_file pointer references a shard the archive never had (zeroed/damaged record, or a
+  writer hbjava misreads). Which file/version is unknown until the next run — the enriched
+  error now names it. `--on-corrupt skip` carries past it.
 
 ### Public API (`com.brandontoner.hbjava`)
 
@@ -221,6 +235,12 @@ missing-archive errors, `parseMoment` intervals.
   instead of throwing. Recovery is bounds-guarded (`off + clen` must fit the bucket file,
   `ulen` ≤ 256 MiB) so a garbage prefix can't drive an OOM allocation. Don't "simplify" this back
   to CRC-only — it would turn recoverable corruption into hard failures.
+- **A bare `HbkException` escapes `processFile`'s context-aware catch.** The corrupt catch only
+  sees `CorruptDataException`; anything thrown as plain `HbkException` (the old dangling-shard
+  error was one) sails past to `main()` with no version/file context — the user sees
+  `error: no file_chunk0.index in archive` and nothing else. Damage-class errors must be
+  `CorruptDataException`; non-damage I/O errors get an explicit context-wrapping catch in
+  `processFile`. Same lesson: log the record, not just the symptom.
 - **`Arrays.equals(a, aFrom, aTo, b, bFrom, bTo)` ranges are independent half-open spans** —
   RestoreDeltas' live comparator first shipped as `(buf, 0, got, b, off, got)`, reusing `got`
   as the END of both spans. That only works while `off == 0` (files < 64 KiB, one loop

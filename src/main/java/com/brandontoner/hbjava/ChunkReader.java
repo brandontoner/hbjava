@@ -11,6 +11,7 @@ import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.Map;
+import java.util.TreeSet;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
@@ -113,15 +114,16 @@ final class ChunkReader implements Closeable {
         long v = ByteBuffer.wrap(ptr).getLong();
         int shard = (int) (v >> 48);
         long off = v & 0xFFFFFFFFFFFFL;
-        ShardFamily fc = fileChunk(shard);
+        ShardFamily fc = fileChunk(shard, ovf, v, off);
 
         long got = 0;
         long keys = 0;
         while (got < size) {
             byte[] blob = fc.read(off + keys * 8, KEY_BATCH * 8);
             if (blob.length == 0) {
-                throw new CorruptDataException(
-                        "chunk list exhausted at " + got + "/" + size + " bytes");
+                throw new CorruptDataException("chunk list exhausted at " + got + "/" + size
+                        + " bytes (file_chunk" + shard + " @ byte_offset " + off
+                        + ", virtual_file@" + ovf + ")");
             }
             for (int j = 0; j + 8 <= blob.length && got < size; j += 8) {
                 long key = ByteBuffer.wrap(blob, j, 8).getLong();
@@ -247,14 +249,25 @@ final class ChunkReader implements Closeable {
                 + " (" + n + " tried, want=" + ulen + ")");
     }
 
-    private ShardFamily fileChunk(int shard) throws IOException {
+    /**
+     * The file_chunk shard family for {@code shard}, opened on first use. A pointer whose shard
+     * id has no directory in the archive means the virtual_file record is damaged (or written by
+     * something hbjava misreads) - never silently read "something else". The error names the
+     * record, the raw pointer it held and the shard ids the archive does have, so the failure can
+     * be diagnosed from the log alone, without re-probing the archive.
+     */
+    private ShardFamily fileChunk(int shard, long ovf, long v, long off) throws IOException {
         ShardFamily fc = fileChunks.get(shard);
         if (fc != null) {
             return fc;
         }
         Path dir = fileChunkDirs.get(shard);
         if (dir == null) {
-            throw new HbkException("no file_chunk" + shard + ".index in archive");
+            throw new CorruptDataException("no file_chunk" + shard + ".index in archive"
+                    + " (virtual_file record at ovf=" + ovf + " holds pointer 0x"
+                    + Long.toHexString(v) + " -> shard " + shard + " @ byte_offset " + off
+                    + "; this archive has file_chunk ids " + new TreeSet<>(fileChunkDirs.keySet())
+                    + ")");
         }
         fc = new ShardFamily(dir);
         fileChunks.put(shard, fc);

@@ -359,6 +359,31 @@ class HyperBackupTest {
                 .filter(e -> e.path().equals(path) && e.isFile()).findFirst().orElseThrow();
     }
 
+    @Test
+    void danglingFileChunkShardErrorNamesPointerAndAvailableIds() throws Exception {
+        Path hbk = SynthArchive.build(tmp, List.of(new SynthArchive.V(Map.of(
+                "docs/readme.txt", List.of(bytes("content\n".repeat(100)))))));
+        Path config = hbk.resolve("Config");
+        // Keep the shard scan satisfied with an empty second shard dir, then hide the real one:
+        // every pointer in the archive now dangles at shard 1, which the archive no longer has.
+        Files.createDirectory(config.resolve("file_chunk2.index"));
+        Files.move(config.resolve("file_chunk1.index"), config.resolve("file_chunk1.index.off"));
+        try (HyperBackup hb = HyperBackup.open(hbk)) {
+            ArchiveEntry readme = hb.entries("db_staging").stream()
+                    .filter(e -> e.path().equals("docs/readme.txt"))
+                    .findFirst().orElseThrow();
+            CorruptDataException cd = assertThrows(CorruptDataException.class,
+                    () -> hb.readBytes(readme));
+            String m = cd.getMessage();
+            assertTrue(m.contains("no file_chunk1.index in archive"), m);
+            assertTrue(m.contains("virtual_file record at ovf="), m);
+            assertTrue(m.contains("pointer 0x"), m);
+            assertTrue(m.contains("shard 1"), m);
+            assertTrue(m.contains("byte_offset"), m);
+            assertTrue(m.contains("[2]"), m); // the only shard the archive now has
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int n = 0;
         for (byte[] p : parts) {

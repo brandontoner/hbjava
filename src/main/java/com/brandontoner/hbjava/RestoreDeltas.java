@@ -1,9 +1,12 @@
 package com.brandontoner.hbjava;
 
+import java.io.BufferedOutputStream;
 import java.io.FilterOutputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
@@ -127,11 +130,20 @@ public final class RestoreDeltas {
             boolean selfDedup,
             boolean verbose,
             boolean exactLive,
-            CorruptPolicy onCorrupt) {
+            CorruptPolicy onCorrupt,
+            Path logFile) {
 
         public Options {
             liveMaps = liveMaps == null ? List.of() : List.copyOf(liveMaps);
             onCorrupt = onCorrupt == null ? CorruptPolicy.FAIL : onCorrupt;
+        }
+
+        /** Options without a log file (library use: no stdout/stderr tee). */
+        public Options(Path out, List<LiveMap> liveMaps, Integer fromVersion, Integer toVersion,
+                       boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
+                       boolean exactLive, CorruptPolicy onCorrupt) {
+            this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
+                    exactLive, onCorrupt, null);
         }
 
         /** Options without an explicit corrupt policy (defaults to {@link CorruptPolicy#FAIL}). */
@@ -139,14 +151,14 @@ public final class RestoreDeltas {
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
                        boolean exactLive) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    exactLive, CorruptPolicy.FAIL);
+                    exactLive, CorruptPolicy.FAIL, null);
         }
 
         /** Options without an exact-live flag (trusts size+mtime for the live check). */
         public Options(Path out, List<LiveMap> liveMaps, Integer fromVersion, Integer toVersion,
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    false, CorruptPolicy.FAIL);
+                    false, CorruptPolicy.FAIL, null);
         }
     }
 
@@ -227,7 +239,24 @@ public final class RestoreDeltas {
             System.exit(2);
             return;
         }
+        PrintStream savedOut = System.out;
+        PrintStream savedErr = System.err;
+        OutputStream logStream = null;
+        int exitCode = 0;
         try {
+            // Tee stdout/stderr into <out>/hbjava.log (append): the console keeps its normal
+            // streams, the log file gets everything in write order - progress, warnings, error
+            // messages and stack traces - so a failed or restarted run is diagnosable after the
+            // fact, not just while someone is watching the terminal.
+            if (opts.logFile() != null) {
+                Files.createDirectories(opts.out());
+                logStream = new BufferedOutputStream(
+                        new FileOutputStream(opts.logFile().toFile(), true), 1 << 16);
+                System.setOut(new PrintStream(new TeeOutputStream(savedOut, logStream), true));
+                System.setErr(new PrintStream(new TeeOutputStream(savedErr, logStream), true));
+                System.out.printf("=== hbjava run %s | logging to %s | args: %s ===%n",
+                        Instant.now(), opts.logFile(), String.join(" ", args));
+            }
             Result r = run(archive, opts);
             // Per-version summaries are printed as each version finishes (see processVersion),
             // so only the run total is repeated here.
@@ -266,11 +295,26 @@ public final class RestoreDeltas {
         } catch (HbkException e) {
             System.err.println("error: " + e.getMessage());
             e.printStackTrace();
-            System.exit(1);
+            exitCode = 1;
         } catch (Exception e) {
             System.err.println("error: " + e);
             e.printStackTrace();
-            System.exit(1);
+            exitCode = 1;
+        } finally {
+            if (logStream != null) {
+                System.out.flush();
+                System.err.flush();
+                System.setOut(savedOut);
+                System.setErr(savedErr);
+                try {
+                    logStream.close();
+                } catch (IOException ignored) {
+                    // best effort
+                }
+            }
+            if (exitCode != 0) {
+                System.exit(exitCode);
+            }
         }
     }
 
@@ -591,6 +635,14 @@ public final class RestoreDeltas {
             }
             throw new CorruptDataException(
                     "version " + versionId + ", file " + archivePath + ": " + cd.getMessage(), cd);
+        } catch (IOException other) {
+            // Any other failure while writing this file (shard/pool read, staging write, ...):
+            // low-level exceptions name the record but not the file - add the version+file
+            // context here so the error is diagnosable from the log alone. Only checksum damage
+            // is skippable (--on-corrupt); an I/O failure is environmental and stays fatal.
+            Files.deleteIfExists(staged);
+            throw new HbkException(
+                    "version " + versionId + ", file " + archivePath + ": " + other, other);
         }
         if (opts.selfDedup() && !extractedHashes.add(HexFormat.of().formatHex(hash))) {
             Files.deleteIfExists(staged);
@@ -1001,6 +1053,44 @@ public final class RestoreDeltas {
         }
     }
 
+    /**
+     * Writes every byte to two sinks. Used by {@link #main} to tee stdout and stderr into the
+     * run log: the console keeps its normal streams, the log file gets everything, in order.
+     */
+    static final class TeeOutputStream extends OutputStream {
+        private final OutputStream first;
+        private final OutputStream second;
+
+        TeeOutputStream(OutputStream first, OutputStream second) {
+            this.first = first;
+            this.second = second;
+        }
+
+        @Override
+        public void write(int b) throws IOException {
+            first.write(b);
+            second.write(b);
+        }
+
+        @Override
+        public void write(byte[] b, int off, int len) throws IOException {
+            first.write(b, off, len);
+            second.write(b, off, len);
+        }
+
+        @Override
+        public void flush() throws IOException {
+            first.flush();
+            second.flush();
+        }
+
+        @Override
+        public void close() throws IOException {
+            first.close();
+            second.close();
+        }
+    }
+
     /** SHA-256 of everything written through it. */
     private static final class HashingOutputStream extends FilterOutputStream {
         private final MessageDigest md;
@@ -1116,7 +1206,7 @@ public final class RestoreDeltas {
         if (from != null && to != null && from > to) {
             throw new IllegalArgumentException("--from " + from + " is after --to " + to);
         }
-        return new Parsed(new Options(out, maps, from, to, dryRun, allowIncomplete, selfDedup, verbose,
-                exactLive, onCorrupt), archive);
+        return new Parsed(new Options(out, maps, from, to, dryRun, allowIncomplete, selfDedup,
+                verbose, exactLive, onCorrupt, out.resolve("hbjava.log")), archive);
     }
 }

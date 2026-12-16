@@ -17,6 +17,7 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
 class RestoreDeltasTest {
@@ -584,5 +585,54 @@ class RestoreDeltasTest {
         String warned = errBuf.toString(StandardCharsets.UTF_8);
         assertTrue(warned.contains("path-length limit"), "skip must be warned about: " + warned);
         assertTrue(warned.contains(tooLongName), "warning must name the file: " + warned);
+    }
+
+    @Test
+    void danglingFileChunkShardAbortsOrFailOrSkipsWithContext(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("docs/readme.txt", List.of(b("x".repeat(5000)))))));
+        // Keep the shard scan satisfied with an empty second shard dir, then hide the real one:
+        // every pointer in the archive now dangles at shard 1, which the archive no longer has.
+        Path config = archive.resolve("Config");
+        Files.createDirectory(config.resolve("file_chunk2.index"));
+        Files.move(config.resolve("file_chunk1.index"), config.resolve("file_chunk1.index.off"));
+
+        // FAIL (default): abort, and the error names the file, the raw pointer it held and the
+        // shard ids the archive does have - diagnosable from the log alone, no re-probing.
+        CorruptDataException cd = assertThrows(CorruptDataException.class,
+                () -> RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                        tmp.resolve("out-fail"), List.of(), null, null, false, false, true,
+                        false, false, RestoreDeltas.CorruptPolicy.FAIL)));
+        String m = cd.getMessage();
+        assertTrue(m.contains("db_staging/docs/readme.txt"), m);
+        assertTrue(m.contains("no file_chunk1.index"), m);
+        assertTrue(m.contains("pointer 0x"), m);
+        assertTrue(m.contains("[2]"), m);
+
+        // SKIP: counted and carried on instead of killing the whole restore.
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out-skip"), List.of(), null, null, false, false, true,
+                false, false, RestoreDeltas.CorruptPolicy.SKIP));
+        assertEquals(1, r.totalSkippedCorrupt());
+        assertEquals(0, r.totalExtracted());
+    }
+
+    @Test
+    void teeOutputStreamWritesToBothSinks() throws Exception {
+        java.io.ByteArrayOutputStream sa = new java.io.ByteArrayOutputStream();
+        java.io.ByteArrayOutputStream sb = new java.io.ByteArrayOutputStream();
+        byte[] payload = b("hello\nworld\n");
+        byte[] expected = new byte[payload.length + 2];
+        System.arraycopy(payload, 0, expected, 0, payload.length);
+        expected[payload.length] = '!';
+        expected[payload.length + 1] = payload[0];
+        try (RestoreDeltas.TeeOutputStream tee = new RestoreDeltas.TeeOutputStream(sa, sb)) {
+            tee.write(payload);
+            tee.write('!');
+            tee.write(payload, 0, 1);
+            tee.flush();
+        }
+        assertArrayEquals(expected, sa.toByteArray());
+        assertArrayEquals(expected, sb.toByteArray());
     }
 }
