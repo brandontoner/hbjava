@@ -1,8 +1,8 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-15 (shard fan-out fix: index
-families past 4095 shards live in subdirectories; failure observability; MD5-fallback chunk
-recovery; no-rescan re-runs).
+Read this first when starting a new chat. Last updated: 2026-12-16 (ACTIVE investigation:
+version-495 `295.mkv` NoSuchFileException — see the section below; the shard fan-out fix
+shipped as `1f00518`, 38/38 green, verified on the real archive).
 
 ## What this is
 
@@ -33,6 +33,73 @@ covers them; `processFile` wraps *any* I/O failure with version+file context; th
 stdout/stderr into `<out>/hbjava.log`; before that, `00c5706`: UUID staging names + over-long
 target skip, `4b04af9`: illegal-name sanitization, `50c5b29`: re-runs trust existing output,
 `10af86b`: whole-file dedup guard).
+
+## ACTIVE investigation: version-495 `295.mkv` — NoSuchFileException (opened 2026-12-16)
+
+**Symptom** (user-reported during a re-run after the fan-out fix, `--on-corrupt` at its default
+FAIL):
+
+```
+error: version 495, file homes/brandon/backup/mini/daily.0/localhost/home/brandon/plex/Library/Application Support/Plex Media Server/Cache/Transcode/Downloads/295/295.mkv: java.nio.file.NoSuchFileException: E:\brandontoner-backup\brandon-nas_1.hbk\Pool\0\15890
+```
+
+**Ruled out — not the staging race the user suspected.** The exception path is archive-side
+(inside the `.hbk`), not the output/staging tree. Throw site: `ChunkReader.openBucket` →
+`Fs.resolveGeneration` → `Files.list` on `Pool/0/<bid>>11>`. `Pool/0/15890` can never be a
+valid bucket dir: the archive has only 193 bucket dirs (ids 0..192; `bucketID.counter` =
+393,431), so dir 15890 ⇒ a decoded bucket id ≈ 32.5M (32,542,720–32,544,767) — garbage read
+from a `chunk_index` record somewhere in this file's chain. The failure reproduces through the
+library API (`readBytes` on the entry throws the same exception).
+
+**What's known so far (Probe495, run 2026-12-16):** the chain head is healthy. vf pointer
+`0x50000aa763338` → `file_chunk` shard 5, offset 2,859,873,080 (in range; family total
+5,338,528,064). The first 64 chunk keys are perfectly sequential (+29 B each), every one a
+direct record → bucket 360148 (dir 175/1748 EXISTS), index offsets stepping by 32. Index
+families: `chunk_index` total 45,677,350,514 / 29-B records; `virtual_file` total
+24,215,513,064 / 56-B records. `homes@495` has 1,559,577 entries. The target file is
+1,152,506,323 B (ovf 11,538,371,888) ≈ 4,400 chunks — so the anomaly is deeper than key 64.
+
+**Where it left off:** `build/probe-src/Probe495b.java` is written but **has not been run yet**
+(probes 515/495/495b all live in `build/probe-src/`, untracked — `build/` is gitignored).
+Probe495b walks up to 6,000 keys, replicates `resolveChunk` (direct + indirect chase, depth ≤
+16), flags SHORT records, `bid < 0`, `bid ≥ 393,431`, or a missing bucket dir, and on the FIRST
+anomaly dumps: the record hex, ci shard + in-shard offset, the ±2 neighbor records, shard-file
+sizes for ciShard−1..+1, and the 12 surrounding chunk-list keys.
+
+### Next steps
+
+1. **Run Probe495b** (no args needed — defaults: archive `E:/brandontoner-backup/brandon-nas_1.hbk`,
+   needle `Transcode/Downloads/295/295.mkv`, version 495):
+
+   ```bash
+   cd /c/Users/brand/IdeaProjects/hbjava && export JAVA_HOME="C:\Users\brand\.jdks\openjdk-27.0.1.1"
+   SQLITE=$(cygpath -w "$(find ~/.gradle/caches/modules-2/files-2.1 -name 'sqlite-jdbc-3.55.0.0.jar' | head -1)")
+   LZ4=$(cygpath -w "$(find ~/.gradle/caches/modules-2/files-2.1 -name 'lz4-java-1.16.0.jar' | head -1)")
+   CP="build/classes/java/main;$SQLITE;$LZ4"
+   javac -cp "$CP" -d build/probe-src/out build/probe-src/Probe495b.java
+   java --enable-native-access=ALL-UNNAMED -cp "build/probe-src/out;$CP" com.brandontoner.hbjava.Probe495b
+   ```
+
+   Native `java` needs Windows-style paths (`cygpath -w`, never `/c/...`); `build/classes`
+   already contains the fan-out fix.
+
+2. **Read the first-anomaly dump** and decide which hop produced the garbage bid:
+   - neighbors healthy, one garbage record ⇒ local archive damage (torn/zeroed record);
+   - neighbors garbage too, or shard sizes look wrong ⇒ offset drift, or a shard hbjava
+     misreads (record size ≠ 29 on that shard, generation resolution, another fan-out wrinkle);
+   - SHORT record ⇒ a genuinely missing shard/gap id (the enriched `short chunk_index record`
+     error already names shard id + stream total for those).
+
+3. **Fix or classify:**
+   - decoder bug ⇒ fix + regression test (mirror the fan-out fix's style);
+   - genuine damage ⇒ throw a `CorruptDataException` naming version/file/key/record hex so
+     `--on-corrupt skip` carries past it. Today the bare `NoSuchFileException` from
+     `Fs.resolveGeneration` stays fatal — same trap as the "bare HbkException escapes
+     processFile" pitfall below.
+
+4. **Re-run the restore** (version 495 first via `--from/--to`, then the whole archive) and
+   confirm no further NoSuchFileException-class failures; re-runs trust existing output, so
+   this is cheap. Update this file + commit.
 
 ## RestoreDeltas (delta-restore CLI)
 
@@ -183,6 +250,8 @@ generation suffixes, shard gaps (hbkit issue #1), corruption detection, encrypti
 missing-archive errors, `parseMoment` intervals.
 
 ## Known gaps / next steps (in rough priority order)
+
+**The ACTIVE investigation above takes precedence over everything listed here.**
 
 1. **Phase 2: client-side encryption.** Scheme is fully documented in `hbkit/src/hbkit/crypto.py`
    and `FORMAT.md` §7: Argon2i-derived task key, libsodium sealed boxes (`vkey.db`), per-version
