@@ -290,7 +290,27 @@ final class ChunkReader implements Closeable {
     private Bucket openBucket(int bucketId) throws IOException {
         Path sub = pool.resolve(String.valueOf(bucketId >> 11));
         String name = String.valueOf(bucketId & 0x7FF);
-        Path indexPath = Fs.resolveGeneration(sub, name + ".index");
+        // A chunk_index record that decodes to a bucket the archive does not have is damaged
+        // metadata (a torn/zeroed record, or a corrupt chunk-key list pointing at a garbage
+        // bid), not an environmental I/O error. Raise it as CorruptDataException so
+        // RestoreDeltas can skip past it under --on-corrupt skip; a bare NoSuchFileException
+        // from Files.list would otherwise be wrapped and kept fatal. (Real case: a zeroed tail
+        // of a file_chunk key list decoded to bid 32543220 -> bucket dir Pool/0/15890, which
+        // the archive never had.)
+        if (!Files.isDirectory(sub)) {
+            throw new CorruptDataException("chunk_index record points to bucket " + bucketId
+                    + " (dir " + (bucketId >> 11) + ", file " + (bucketId & 0x7FF)
+                    + "), but bucket directory " + sub + " does not exist - the chunk_index record"
+                    + " or the file's chunk-key list is damaged, or the archive is missing this"
+                    + " bucket");
+        }
+        Path indexPath;
+        try {
+            indexPath = Fs.resolveGeneration(sub, name + ".index");
+        } catch (HbkException e) {
+            throw new CorruptDataException("bucket directory " + sub + " exists but has no " + name
+                    + ".index - the bucket index is missing (archive truncated or damaged)", e);
+        }
         byte[] idx = Files.readAllBytes(indexPath);
         if (idx.length < ShardFamily.HEADER_SIZE) {
             throw new UnsupportedArchiveException("bucket " + bucketId + ": index shorter than header");
@@ -306,7 +326,14 @@ final class ChunkReader implements Closeable {
             throw new UnsupportedArchiveException("bucket " + bucketId + ": index record size "
                     + recordSize + ", only 28 and 32 are implemented");
         }
-        Path dataPath = Fs.resolveGeneration(sub, name + ".bucket");
+        Path dataPath;
+        try {
+            dataPath = Fs.resolveGeneration(sub, name + ".bucket");
+        } catch (HbkException e) {
+            throw new CorruptDataException("bucket " + bucketId + " has " + name
+                    + ".index but no " + name + ".bucket - the bucket payload is missing"
+                    + " (archive truncated or damaged)", e);
+        }
         RandomAccessFile data = new RandomAccessFile(dataPath.toFile(), "r");
         return new Bucket(idx, recordSize, data);
     }

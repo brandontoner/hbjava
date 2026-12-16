@@ -426,6 +426,32 @@ class HyperBackupTest {
         }
     }
 
+    @Test
+    void chunkPointingAtMissingBucketDirIsCorruptDataNotFatalIo() throws Exception {
+        Path hbk = SynthArchive.build(tmp, List.of(new SynthArchive.V(Map.of(
+                "f.txt", List.of(bytes("payload\n".repeat(10)))))));
+        // Corrupt the single chunk_index record's bid so it decodes to bucket 2048, whose bucket
+        // directory (Pool/0/1) the archive does not have - the damaged-metadata case that used to
+        // surface as a bare NoSuchFileException (fatal even under --on-corrupt skip). Record 0
+        // lives at file offset 64; the bid is the big-endian i32 at record offset 1.
+        Path ci = hbk.resolve("Pool").resolve("chunk_index").resolve("0.idx");
+        byte[] raw = Files.readAllBytes(ci);
+        int bidOff = 64 + 1;
+        raw[bidOff] = 0;
+        raw[bidOff + 1] = 0;
+        raw[bidOff + 2] = 8; // 2048 big-endian -> dir 2048 >> 11 = 1, which the archive lacks
+        raw[bidOff + 3] = 0;
+        Files.write(ci, raw);
+        try (HyperBackup hb = HyperBackup.open(hbk)) {
+            ArchiveEntry f = singleFile(hb, "f.txt");
+            CorruptDataException cd = assertThrows(CorruptDataException.class, () -> hb.readBytes(f));
+            String m = cd.getMessage();
+            assertTrue(m.contains("bucket directory"), m);
+            assertTrue(m.contains("does not exist"), m);
+            assertTrue(m.contains("2048"), m);
+        }
+    }
+
     private static byte[] concat(byte[]... parts) {
         int n = 0;
         for (byte[] p : parts) {

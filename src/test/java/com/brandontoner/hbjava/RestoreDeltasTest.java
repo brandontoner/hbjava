@@ -618,6 +618,42 @@ class RestoreDeltasTest {
     }
 
     @Test
+    void chunkPointingAtMissingBucketDirAbortsOrFailOrSkipsWithContext(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("docs/readme.txt", List.of(b("x".repeat(5000)))))));
+        // Corrupt the single chunk_index record's bid so it decodes to bucket 2048, whose bucket
+        // directory (Pool/0/1) the archive does not have - the damaged-metadata case that used to
+        // surface as a bare NoSuchFileException, fatal even under --on-corrupt skip. Record 0 is at
+        // file offset 64; the bid is the big-endian i32 at record offset 1.
+        Path ci = archive.resolve("Pool").resolve("chunk_index").resolve("0.idx");
+        byte[] raw = Files.readAllBytes(ci);
+        int bidOff = 64 + 1;
+        raw[bidOff] = 0;
+        raw[bidOff + 1] = 0;
+        raw[bidOff + 2] = 8; // 2048 big-endian -> dir 2048 >> 11 = 1, which the archive lacks
+        raw[bidOff + 3] = 0;
+        Files.write(ci, raw);
+
+        // FAIL (default): abort, and the error names the file and the missing bucket directory.
+        CorruptDataException cd = assertThrows(CorruptDataException.class,
+                () -> RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                        tmp.resolve("out-fail"), List.of(), null, null, false, false, true,
+                        false, false, RestoreDeltas.CorruptPolicy.FAIL)));
+        String m = cd.getMessage();
+        assertTrue(m.contains("docs/readme.txt"), m);
+        assertTrue(m.contains("bucket directory"), m);
+        assertTrue(m.contains("does not exist"), m);
+
+        // SKIP: counted and carried on instead of killing the whole restore - the
+        // --on-corrupt skip path a bare NoSuchFileException never reached.
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out-skip"), List.of(), null, null, false, false, true,
+                false, false, RestoreDeltas.CorruptPolicy.SKIP));
+        assertEquals(1, r.totalSkippedCorrupt());
+        assertEquals(0, r.totalExtracted());
+    }
+
+    @Test
     void teeOutputStreamWritesToBothSinks() throws Exception {
         java.io.ByteArrayOutputStream sa = new java.io.ByteArrayOutputStream();
         java.io.ByteArrayOutputStream sb = new java.io.ByteArrayOutputStream();
