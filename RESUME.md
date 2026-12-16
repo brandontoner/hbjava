@@ -3,7 +3,9 @@
 Read this first when starting a new chat. Last updated: 2026-12-16 (version-495 `295.mkv`
 NoSuchFileException investigation **RESOLVED** — root cause: zeroed tail of
 `Config/file_chunk5.index/340.idx.731`; the file is fully recoverable, see the section below.
-Shard fan-out fix shipped as `1f00518`, 38/38 green, verified on the real archive).
+Hardening shipped as `8c56d3e`: a chunk record pointing at a missing bucket dir now raises a
+named `CorruptDataException` (skippable via `--on-corrupt skip`) instead of a fatal bare
+`NoSuchFileException`. Shard fan-out fix shipped as `1f00518`. 40/40 green).
 
 ## What this is
 
@@ -92,11 +94,19 @@ lost. (A whole-list grid walk confirmed: 300k keys scanned, only this one damage
 2. **Repair in place:** write the 466 reconstructed keys (3,728 B) at offset 8,384,880 of
    `340.idx.731` (back the shard up first). Values verified 466/466; the region is zero garbage
    today, so writing correct keys can only help.
-3. **hbjava hardening (optional, separate):** a decoded `bid ≥ bucketID.counter` (or `bid >> 11`
-   past the last bucket dir) is data damage and should throw `CorruptDataException` (named,
-   skippable). Today it falls through to `Files.list` → bare `NoSuchFileException`, which
-   `processFile` wraps but keeps **fatal even under `--on-corrupt skip`** — the user can't skip
-   past this file. Same trap as the "bare HbkException escapes processFile" pitfall below.
+3. **hbjava hardening — DONE (`8c56d3e`):** `ChunkReader.openBucket` now validates bucket
+   resolution and raises a named `CorruptDataException` (skippable via `--on-corrupt skip`) when
+   the bucket **directory** does not exist, or when the directory exists but its `.index` /
+   `.bucket` file is missing. Previously these fell through to `Files.list` /
+   `Fs.resolveGeneration` → bare `NoSuchFileException` / `HbkException`, which `processFile`
+   wraps but keeps **fatal even under `--on-corrupt skip`**. Proven end-to-end by
+   `RestoreDeltasTest.chunkPointingAtMissingBucketDirAbortsOrFailOrSkipsWithContext` (FAIL aborts
+   naming file + bucket dir; SKIP counts the file and carries on) plus a HyperBackup-level unit
+   test; 40/40 green. **Scope note:** this is the `bid >> 11` past-the-last-dir half of the idea,
+   implemented as a directory-existence check — not a `bid ≥ bucketID.counter` decode-time guard.
+   The counter isn't plumbed into `ChunkReader`, and `SynthArchive` writes no counter file, so the
+   missing-dir check catches the same damage class (garbage bid → dir outside the archive's 0..192)
+   while staying testable. A decode-time `bid ≥ counter` guard remains a possible future add.
 
 **Probe notes:** `build/probe-src/Probe495d.java` (payload-driven walk reproducing `extract()`'s
 stop + reader-identical `ByteBuffer.wrap(idx, boff, 4).getInt()` record reads) located the failing
@@ -254,9 +264,11 @@ missing-archive errors, `parseMoment` intervals.
 
 ## Known gaps / next steps (in rough priority order)
 
-**The version-495 investigation above is RESOLVED** (archive data damage, file recoverable) — its
-"How to fix" options (re-copy from NAS, or in-place shard repair) are the current top priority.
-The items below are the backlog.
+**The version-495 investigation above is RESOLVED** (archive data damage, file recoverable), and the
+optional hbjava hardening (option 3) **landed in `8c56d3e`** — a chunk record pointing at a missing
+bucket dir is now a named, `--on-corrupt skip`-able `CorruptDataException` instead of a fatal bare
+`NoSuchFileException`. The user is wiping and re-running the backup, so the re-copy / in-place-repair
+options are moot for this archive. The items below are the backlog.
 
 1. **Phase 2: client-side encryption.** Scheme is fully documented in `hbkit/src/hbkit/crypto.py`
    and `FORMAT.md` §7: Argon2i-derived task key, libsodium sealed boxes (`vkey.db`), per-version
