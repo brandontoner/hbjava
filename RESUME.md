@@ -1,11 +1,11 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-16 (version-495 `295.mkv`
-NoSuchFileException investigation **RESOLVED** — root cause: zeroed tail of
-`Config/file_chunk5.index/340.idx.731`; the file is fully recoverable, see the section below.
-Hardening shipped as `8c56d3e`: a chunk record pointing at a missing bucket dir now raises a
-named `CorruptDataException` (skippable via `--on-corrupt skip`) instead of a fatal bare
-`NoSuchFileException`. Shard fan-out fix shipped as `1f00518`. 40/40 green).
+Read this first when starting a new chat. Last updated: 2026-12-22 (RestoreDeltas
+live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor
+landed through `4f21391`, 41/41 green; next step is the `--stat-threads` knob, see the
+ACTIVE section below. Previous milestone: version-495 `295.mkv` NoSuchFileException
+investigation **RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file
+fully recoverable; hardening `8c56d3e`, shard fan-out fix `1f00518`).
 
 ## What this is
 
@@ -25,8 +25,8 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 38/38 pass (18 `HyperBackupTest` + 1 `MainTest` + 19 `RestoreDeltasTest`).
-Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
+`./gradlew test` → 41/41 pass (19 `HyperBackupTest` + 1 `MainTest` + 21 `RestoreDeltasTest`,
+zero skipped). Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
 4095 shards fan their overflow into `<family>/<n>/`, so the old flat scan read every chunk key
 ≥ 4096 × 8 MiB as corrupt — the user's version-515 `short chunk_index record` cluster; verified
 on the real archive, the reported file now extracts MD5-clean) and before that the
@@ -36,6 +36,65 @@ covers them; `processFile` wraps *any* I/O failure with version+file context; th
 stdout/stderr into `<out>/hbjava.log`; before that, `00c5706`: UUID staging names + over-long
 target skip, `4b04af9`: illegal-name sanitization, `50c5b29`: re-runs trust existing output,
 `10af86b`: whole-file dedup guard).
+
+## ACTIVE: RestoreDeltas live-stat performance (2026-12-22)
+
+Goal: cut fresh-run wall time. Profiling on the real archive showed the live `stat()`
+calls (`LiveCache.state()` SMB round-trips) dominating; extraction on E: already maxes
+a single thread. **User's call (2026-12-22): stat() is where extra threads pay off
+most — start there.**
+
+I/O topology (confirmed 2026-12-22): `Z:` = `\\Brandon-win-nas\d`, a **network SMB share
+on a separate machine**; extraction writes to local `E:` (Storage Space). Different
+devices ⇒ stat threads and extraction don't contend; more stat threads overlap for free.
+
+### Landed (all pushed to `origin/main`, 41/41 green after each step)
+
+| commit | what |
+|---|---|
+| `bb2192d` | prefetch live stats in parallel (fan `state()` onto a pool) |
+| `b58c94a` | bound the prefetch with windows (`LIVE_PREFETCH_WINDOW = 8192`; a share can be 1.5M entries) |
+| `41c9a4b` | `processVersion → CompletableFuture<VersionStat>`, `prefetch → CompletableFuture<Void>`; callers `join()`. Purely structural — `processFile` deliberately left `void` until it actually runs off-thread |
+| `4f21391` | **chaining/pipelining**: window N+1's prefetch is kicked off before window N's join, so stats run on the pool while the main thread extracts/scans the previous window. ≤2 windows in flight; the per-window join still precedes that window's process loop, so `processFile` reads memoized stats — no racing, dedup decisions unchanged |
+
+Current pipeline: `run()` → serial version loop → `processVersion()` (future) → per
+share: windowed prefetch (chained, ≤2 in flight) → serial `processFile()` per candidate.
+`LiveCache.state()` memoizes (absent results included); a failed prefetch stat is simply
+uncached and `processFile`'s lazy call retries it, so a prefetch hiccup can never change
+a result.
+
+Parked: `git stash@{0}` = timing instrumentation (shelved when pivoting to the CF
+refactor). Pop it if per-phase timing is needed.
+
+### Next steps (in order)
+
+1. **`--stat-threads N` knob + raise the stat-pool cap.** `newLiveStatPool()` is
+   `min(32, max(8, procs*2))` — the 32 cap is conservative for latency-bound SMB stats
+   (pure I/O wait tolerates oversubscription). Add a `statThreads` component to
+   `Options`, parse `--stat-threads` in `parseArgs` (switch ~line 1276) + the usage
+   block (~line 72), and feed the pool factory. **Blast radius verified 2026-12-22:**
+   every test call site uses the 8-arg or 10-arg delegating ctor — none passes `logFile`
+   (the 11th component) — so only the canonical ctor + the three delegating ctors need
+   touching; no test changes. The default must preserve current behavior (0/absent →
+   existing formula) so the 41 tests stay green untouched.
+2. **Measure the stat-vs-extract balance** before/after. Pipelining can't lower the stat
+   floor — it only hides process time behind stats; if stats still dominate afterward,
+   the lever is more parallelism, not overlap. The parked stash has instrumentation.
+3. **Bigger structural step (later; user floated "different threadpools for different
+   usecases"):** parallelize `processFile` on its own extraction pool. Prereqs:
+   `VersionAgg` counters atomic, `extractedHashes` a concurrent set; collision-rename
+   ordering becomes non-deterministic for case-only name clashes (edge case). A code
+   comment already reserves a separate pool for this.
+4. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
+   <8192 files, so they exercise only the single-window path; correctness is robust
+   regardless (lazy `state()` retry), but the overlap bookkeeping is untested.
+
+### Conventions that kept runs clean
+
+- Commit message via a scratch file (apostrophes), `git commit -F "C:/Users/brand/..."`
+  — native git cannot read MSYS `/c/...` paths (`$HOME` expansion breaks it).
+- Stage only the source file; `.idea/gradle.xml` stays dirty (IDE noise), never commit it.
+- Push after each green step; the commit chain above is the audit trail.
 
 ## RESOLVED investigation: version-495 `295.mkv` — NoSuchFileException (opened + closed 2026-12-16)
 
@@ -268,7 +327,8 @@ missing-archive errors, `parseMoment` intervals.
 optional hbjava hardening (option 3) **landed in `8c56d3e`** — a chunk record pointing at a missing
 bucket dir is now a named, `--on-corrupt skip`-able `CorruptDataException` instead of a fatal bare
 `NoSuchFileException`. The user is wiping and re-running the backup, so the re-copy / in-place-repair
-options are moot for this archive. The items below are the backlog.
+options are moot for this archive. The items below are the backlog — the active
+performance work (live-stat parallelism) is tracked in its own ACTIVE section above.
 
 1. **Phase 2: client-side encryption.** Scheme is fully documented in `hbkit/src/hbkit/crypto.py`
    and `FORMAT.md` §7: Argon2i-derived task key, libsodium sealed boxes (`vkey.db`), per-version
