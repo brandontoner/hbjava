@@ -408,7 +408,7 @@ public final class RestoreDeltas {
                 }
                 String folder = uniqueFolder(v, usedFolders);
                 stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        live, targetOwners, maxPathLen, liveStatPool));
+                        live, targetOwners, maxPathLen, liveStatPool).join());
             }
             recovered = hb.recoveredChunks();
         } finally {
@@ -431,7 +431,7 @@ public final class RestoreDeltas {
      *  entries, and holding every future/path at once would spike memory by hundreds of MB. */
     private static final int LIVE_PREFETCH_WINDOW = 8192;
 
-    private static VersionStat processVersion(HyperBackup hb, BackupVersion v, String folder,
+    private static CompletableFuture<VersionStat> processVersion(HyperBackup hb, BackupVersion v, String folder,
                                               Options opts, Set<String> extractedHashes,
                                               Map<String, Map<String, ArchiveEntry>> prevByShare,
                                               List<String> shares,
@@ -463,7 +463,11 @@ public final class RestoreDeltas {
             for (int start = 0; start < shareCands; start += LIVE_PREFETCH_WINDOW) {
                 List<ArchiveEntry> window = candidates.subList(
                         start, Math.min(start + LIVE_PREFETCH_WINDOW, shareCands));
-                live.prefetch(candidatePaths(window), liveStatPool);
+                // Join now, before this window's process loop, so processFile reads memoized
+                // stats instead of racing the prefetch (a lazy state() call would stat the same
+                // path a second time). Holding this future across windows is what a later step
+                // uses to pipeline prefetch against processing.
+                live.prefetch(candidatePaths(window), liveStatPool).join();
                 for (ArchiveEntry curE : window) {
                     agg.candidates++;
                     processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live,
@@ -483,7 +487,9 @@ public final class RestoreDeltas {
                 agg.renamedCollision, agg.skippedTooLong, agg.skippedUnsupported,
                 agg.skippedCorrupt, agg.bytes);
         progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
-        return stat;
+        // The body ran to completion synchronously - any IOException from processFile already
+        // threw above - so this future is already complete; run() joins it for the result.
+        return CompletableFuture.completedFuture(stat);
     }
 
     /**
@@ -836,22 +842,28 @@ public final class RestoreDeltas {
 
         /**
          * Stat the live counterparts of {@code archivePaths} concurrently, warming the cache so
-         * the serial process loop reads memoized values instead of issuing one latency-bound SMB
+         * the process loop reads memoized values instead of issuing one latency-bound SMB
          * round-trip per file. Each path is stat'd at most once; {@link #state} is exception-safe
          * (a failed stat is memoized absent and the lazy call retries it), so any completion
-         * failure is swallowed rather than aborting the run over one bad path. Blocks until the
-         * whole batch is done. No-op without an executor (no live maps).
+         * failure is swallowed rather than aborting the run over one bad path. Returns the batch's
+         * completion future - infallible, so joining never throws - instead of blocking on it; the
+         * caller joins when it needs the stats memoized, which is what lets a later step overlap
+         * one window's prefetch with the previous window's processing. Without an executor (no live
+         * maps) this is a no-op returning an already-completed future.
          */
-        void prefetch(List<String> archivePaths, ExecutorService executor) {
+        CompletableFuture<Void> prefetch(List<String> archivePaths, ExecutorService executor) {
             if (executor == null || archivePaths.isEmpty()) {
-                return;
+                return CompletableFuture.completedFuture(null);
             }
             CompletableFuture<?>[] futures = new CompletableFuture<?>[archivePaths.size()];
             for (int i = 0; i < archivePaths.size(); i++) {
                 String archivePath = archivePaths.get(i);
                 futures[i] = CompletableFuture.runAsync(() -> state(archivePath), executor);
             }
-            CompletableFuture.allOf(futures).exceptionally(t -> null).join();
+            // Hand back the batch future rather than blocking: completion is infallible (every stat
+            // is exception-safe and a failed stat is simply left uncached for the lazy path to
+            // retry), so the caller can join it wherever it actually needs the values.
+            return CompletableFuture.allOf(futures).exceptionally(t -> null);
         }
     }
 
