@@ -193,6 +193,33 @@ class RestoreDeltasTest {
     }
 
     @Test
+    void statThreadsKnobSizesThePoolWithoutChangingResults(@TempDir Path tmp) throws Exception {
+        // The knob only sizes the prefetch pool; every dedup decision must come out
+        // identical to a default-pool run (stats are memoized the same way either way).
+        Path archive = threeVersionArchive(tmp);
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live.resolve("a"));
+        Files.write(live.resolve("a/keep.txt"), b("SAME")); // matches the backup -> skipped live
+        Files.write(live.resolve("a/chg.txt"), b("V0"));    // older -> extracted
+
+        RestoreDeltas.Result rd = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out-default"), List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+
+        RestoreDeltas.Result rk = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                tmp.resolve("out-knob"), List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false, false,
+                RestoreDeltas.CorruptPolicy.FAIL, null, 64));
+
+        assertEquals(rd.totalExtracted(), rk.totalExtracted());
+        assertEquals(rd.versions().size(), rk.versions().size());
+        for (int i = 0; i < rd.versions().size(); i++) {
+            assertEquals(rd.versions().get(i).extracted(), rk.versions().get(i).extracted());
+            assertEquals(rd.versions().get(i).skippedLive(), rk.versions().get(i).skippedLive());
+        }
+    }
+
+    @Test
     void fromSeedsAgainstPredecessor(@TempDir Path tmp) throws Exception {
         Path archive = threeVersionArchive(tmp);
         Path out = tmp.resolve("out");

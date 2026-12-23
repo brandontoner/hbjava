@@ -83,6 +83,9 @@ import java.util.concurrent.atomic.AtomicLong;
  *   --on-corrupt fail|skip what to do when the archive's checksums disagree with the data:
  *                          fail (default) aborts the run with a stack trace; skip logs the
  *                          file and continues (counted as corrupt-skipped)
+ *   --stat-threads N       live-stat prefetch pool size (default: auto, capped at 32);
+ *                          stats are pure network I/O wait, so oversubscribing is usually
+ *                          safe when the live tree is a remote drive
  * </pre>
  */
 public final class RestoreDeltas {
@@ -135,7 +138,8 @@ public final class RestoreDeltas {
             boolean verbose,
             boolean exactLive,
             CorruptPolicy onCorrupt,
-            Path logFile) {
+            Path logFile,
+            int statThreads) {
 
         public Options {
             liveMaps = liveMaps == null ? List.of() : List.copyOf(liveMaps);
@@ -147,7 +151,7 @@ public final class RestoreDeltas {
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
                        boolean exactLive, CorruptPolicy onCorrupt) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    exactLive, onCorrupt, null);
+                    exactLive, onCorrupt, null, 0);
         }
 
         /** Options without an explicit corrupt policy (defaults to {@link CorruptPolicy#FAIL}). */
@@ -155,14 +159,14 @@ public final class RestoreDeltas {
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
                        boolean exactLive) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    exactLive, CorruptPolicy.FAIL, null);
+                    exactLive, CorruptPolicy.FAIL, null, 0);
         }
 
         /** Options without an exact-live flag (trusts size+mtime for the live check). */
         public Options(Path out, List<LiveMap> liveMaps, Integer fromVersion, Integer toVersion,
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    false, CorruptPolicy.FAIL, null);
+                    false, CorruptPolicy.FAIL, null, 0);
         }
     }
 
@@ -357,7 +361,7 @@ public final class RestoreDeltas {
         // serves so the finally below always reaps it. Right now that is the only kind of
         // parallel work; if extraction is ever parallelized too (a different device: E: vs the
         // live share), give it its own pool rather than sharing this one.
-        ExecutorService liveStatPool = opts.liveMaps().isEmpty() ? null : newLiveStatPool();
+        ExecutorService liveStatPool = opts.liveMaps().isEmpty() ? null : newLiveStatPool(opts.statThreads());
         try (HyperBackup hb = HyperBackup.open(archive)) {
             List<BackupVersion> vs = new ArrayList<>(hb.versions());
             vs.sort((a, b) -> {
@@ -580,11 +584,14 @@ public final class RestoreDeltas {
      * A small fixed pool for the latency-bound live-stat prefetch. SMB stats are pure I/O wait,
      * so a couple of threads per core hide the network round-trips without oversubscribing the
      * NAS or this machine (the cap matters on a resource-starved host - hundreds of threads would
-     * not help and would cost stack memory). Daemon threads so a bug can never keep the JVM
-     * alive; the run also shuts the pool down explicitly.
+     * not help and would cost stack memory). {@code statThreads > 0} (the {@code --stat-threads}
+     * knob) overrides the auto sizing; anything else falls back to the formula. Daemon threads so
+     * a bug can never keep the JVM alive; the run also shuts the pool down explicitly.
      */
-    private static ExecutorService newLiveStatPool() {
-        int threads = Math.min(32, Math.max(8, Runtime.getRuntime().availableProcessors() * 2));
+    private static ExecutorService newLiveStatPool(int statThreads) {
+        int threads = statThreads > 0
+                ? statThreads
+                : Math.min(32, Math.max(8, Runtime.getRuntime().availableProcessors() * 2));
         return Executors.newFixedThreadPool(threads, r -> {
             Thread t = new Thread(r, "hbjava-live-stat");
             t.setDaemon(true);
@@ -1270,6 +1277,7 @@ public final class RestoreDeltas {
         boolean verbose = false;
         boolean exactLive = false;
         CorruptPolicy onCorrupt = CorruptPolicy.FAIL;
+        int statThreads = 0;
         Path archive = null;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
@@ -1318,6 +1326,16 @@ public final class RestoreDeltas {
                     }
                     to = Integer.parseInt(args[i]);
                 }
+                case "--stat-threads" -> {
+                    if (++i >= args.length) {
+                        throw new IllegalArgumentException("--stat-threads needs a thread count");
+                    }
+                    statThreads = Integer.parseInt(args[i]);
+                    if (statThreads <= 0) {
+                        throw new IllegalArgumentException(
+                                "--stat-threads wants a positive count, got '" + args[i] + "'");
+                    }
+                }
                 default -> {
                     if (a.startsWith("-")) {
                         throw new IllegalArgumentException("unknown option: " + a);
@@ -1339,6 +1357,6 @@ public final class RestoreDeltas {
             throw new IllegalArgumentException("--from " + from + " is after --to " + to);
         }
         return new Parsed(new Options(out, maps, from, to, dryRun, allowIncomplete, selfDedup,
-                verbose, exactLive, onCorrupt, out.resolve("hbjava.log")), archive);
+                verbose, exactLive, onCorrupt, out.resolve("hbjava.log"), statThreads), archive);
     }
 }
