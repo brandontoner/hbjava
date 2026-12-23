@@ -1,9 +1,10 @@
 # RESUME — where this project stands
 
 Read this first when starting a new chat. Last updated: 2026-12-22 (RestoreDeltas
-live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor
-landed through `4f21391`, 41/41 green; next step is the `--stat-threads` knob, see the
-ACTIVE section below. Previous milestone: version-495 `295.mkv` NoSuchFileException
+live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor +
+the `--stat-threads` knob landed through `02efb96`, 42/42 green; next step is measuring
+the stat-vs-extract balance on a real run, see the ACTIVE section below. Previous
+milestone: version-495 `295.mkv` NoSuchFileException
 investigation **RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file
 fully recoverable; hardening `8c56d3e`, shard fan-out fix `1f00518`).
 
@@ -25,7 +26,7 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 41/41 pass (19 `HyperBackupTest` + 1 `MainTest` + 21 `RestoreDeltasTest`,
+`./gradlew test` → 42/42 pass (19 `HyperBackupTest` + 1 `MainTest` + 22 `RestoreDeltasTest`,
 zero skipped). Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
 4095 shards fan their overflow into `<family>/<n>/`, so the old flat scan read every chunk key
 ≥ 4096 × 8 MiB as corrupt — the user's version-515 `short chunk_index record` cluster; verified
@@ -48,7 +49,7 @@ I/O topology (confirmed 2026-12-22): `Z:` = `\\Brandon-win-nas\d`, a **network S
 on a separate machine**; extraction writes to local `E:` (Storage Space). Different
 devices ⇒ stat threads and extraction don't contend; more stat threads overlap for free.
 
-### Landed (all pushed to `origin/main`, 41/41 green after each step)
+### Landed (all pushed to `origin/main`, 42/42 green after each step)
 
 | commit | what |
 |---|---|
@@ -56,6 +57,7 @@ devices ⇒ stat threads and extraction don't contend; more stat threads overlap
 | `b58c94a` | bound the prefetch with windows (`LIVE_PREFETCH_WINDOW = 8192`; a share can be 1.5M entries) |
 | `41c9a4b` | `processVersion → CompletableFuture<VersionStat>`, `prefetch → CompletableFuture<Void>`; callers `join()`. Purely structural — `processFile` deliberately left `void` until it actually runs off-thread |
 | `4f21391` | **chaining/pipelining**: window N+1's prefetch is kicked off before window N's join, so stats run on the pool while the main thread extracts/scans the previous window. ≤2 windows in flight; the per-window join still precedes that window's process loop, so `processFile` reads memoized stats — no racing, dedup decisions unchanged |
+| `02efb96` | **`--stat-threads N` knob**: `Options.statThreads` (12th component; the three delegating ctors pass 0 = auto), `parseArgs` validates positive, `newLiveStatPool(int)` overrides the formula when > 0. New test pins identical dedup decisions vs the default-pool run |
 
 Current pipeline: `run()` → serial version loop → `processVersion()` (future) → per
 share: windowed prefetch (chained, ≤2 in flight) → serial `processFile()` per candidate.
@@ -68,24 +70,17 @@ refactor). Pop it if per-phase timing is needed.
 
 ### Next steps (in order)
 
-1. **`--stat-threads N` knob + raise the stat-pool cap.** `newLiveStatPool()` is
-   `min(32, max(8, procs*2))` — the 32 cap is conservative for latency-bound SMB stats
-   (pure I/O wait tolerates oversubscription). Add a `statThreads` component to
-   `Options`, parse `--stat-threads` in `parseArgs` (switch ~line 1276) + the usage
-   block (~line 72), and feed the pool factory. **Blast radius verified 2026-12-22:**
-   every test call site uses the 8-arg or 10-arg delegating ctor — none passes `logFile`
-   (the 11th component) — so only the canonical ctor + the three delegating ctors need
-   touching; no test changes. The default must preserve current behavior (0/absent →
-   existing formula) so the 41 tests stay green untouched.
-2. **Measure the stat-vs-extract balance** before/after. Pipelining can't lower the stat
-   floor — it only hides process time behind stats; if stats still dominate afterward,
-   the lever is more parallelism, not overlap. The parked stash has instrumentation.
-3. **Bigger structural step (later; user floated "different threadpools for different
+1. **Measure the stat-vs-extract balance on a real run, then tune `--stat-threads`.**
+   The knob landed in `02efb96` (default 0 = auto formula `min(32, max(8, procs*2))`).
+   Pipelining can't lower the stat floor — it only hides process time behind stats; if
+   stats still dominate afterward, the lever is more parallelism, not overlap. The
+   parked stash has instrumentation.
+2. **Bigger structural step (later; user floated "different threadpools for different
    usecases"):** parallelize `processFile` on its own extraction pool. Prereqs:
    `VersionAgg` counters atomic, `extractedHashes` a concurrent set; collision-rename
    ordering becomes non-deterministic for case-only name clashes (edge case). A code
    comment already reserves a separate pool for this.
-4. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
+3. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
    <8192 files, so they exercise only the single-window path; correctness is robust
    regardless (lazy `state()` retry), but the overlap bookkeeping is untested.
 
