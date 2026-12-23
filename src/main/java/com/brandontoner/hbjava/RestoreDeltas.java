@@ -427,6 +427,10 @@ public final class RestoreDeltas {
         return new Result(stats, recovered);
     }
 
+    /** Bound the live-stat prefetch to this many paths in flight - a single share can be 1.5M
+     *  entries, and holding every future/path at once would spike memory by hundreds of MB. */
+    private static final int LIVE_PREFETCH_WINDOW = 8192;
+
     private static VersionStat processVersion(HyperBackup hb, BackupVersion v, String folder,
                                               Options opts, Set<String> extractedHashes,
                                               Map<String, Map<String, ArchiveEntry>> prevByShare,
@@ -447,21 +451,27 @@ public final class RestoreDeltas {
             Map<String, ArchiveEntry> cur = fileMap(entries);
             Map<String, ArchiveEntry> prev = prevByShare.get(share);
             List<ArchiveEntry> candidates = changedEntries(cur, prev);
-            // Warm the live-stat cache for the whole candidate batch up front: each stat is an
-            // independent, latency-bound round-trip to the live tree (an SMB share in practice),
-            // and stat'ing them one file at a time inside processFile dominated a fresh run. The
-            // stats are memoized, so the serial loop below reads them from cache. No-op when there
-            // is no pool (no live maps); a stat that fails is simply not cached and processFile's
-            // lazy call retries it, so a prefetch hiccup can never change a result.
-            live.prefetch(candidatePaths(candidates), liveStatPool);
             int shareCands = candidates.size();
-            for (ArchiveEntry curE : candidates) {
-                agg.candidates++;
-                processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live, targetOwners,
-                        maxPathLen);
-                if (agg.candidates % 2000 == 0) {
-                    progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
-                            agg.candidates, (System.nanoTime() - versionStart) / 1e9));
+            // Warm the live-stat cache in bounded windows: each stat is an independent,
+            // latency-bound round-trip to the live tree (an SMB share in practice), and stat'ing
+            // them one file at a time inside processFile dominated a fresh run. Windows keep the
+            // in-flight futures/paths bounded (a single share can be 1.5M entries) while each
+            // window's stats still run in parallel on the pool. The stats are memoized, so the
+            // serial process loop reads them from cache. No-op when there is no pool (no live
+            // maps); a stat that fails is simply not cached and processFile's lazy call retries
+            // it, so a prefetch hiccup can never change a result.
+            for (int start = 0; start < shareCands; start += LIVE_PREFETCH_WINDOW) {
+                List<ArchiveEntry> window = candidates.subList(
+                        start, Math.min(start + LIVE_PREFETCH_WINDOW, shareCands));
+                live.prefetch(candidatePaths(window), liveStatPool);
+                for (ArchiveEntry curE : window) {
+                    agg.candidates++;
+                    processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live,
+                            targetOwners, maxPathLen);
+                    if (agg.candidates % 2000 == 0) {
+                        progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
+                                agg.candidates, (System.nanoTime() - versionStart) / 1e9));
+                    }
                 }
             }
             prevByShare.put(share, cur);
