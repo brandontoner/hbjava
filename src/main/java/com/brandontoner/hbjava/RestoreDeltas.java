@@ -27,7 +27,11 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
+import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -330,8 +334,8 @@ public final class RestoreDeltas {
         LiveCache live = new LiveCache(opts.liveMaps());
         if (!opts.liveMaps().isEmpty()) {
             progress(String.format(
-                    "live checks: lazy - each mapped live path stat'd on first need, then memoized"
-                            + " (%d mapping(s))",
+                    "live checks: on - each share's changed files' live paths stat'd in parallel,"
+                            + " memoized per run (%d mapping(s))",
                     opts.liveMaps().size()));
         }
         // Windows path-length policy for THIS machine, probed once per run: MAX_PATH (259 usable
@@ -349,6 +353,11 @@ public final class RestoreDeltas {
         // ~1.5M entries on a full archive - cheap next to the dedup hash set.
         Map<String, String> targetOwners = new ConcurrentHashMap<>();
         long recovered = 0;
+        // One pool for the latency-bound live-stat prefetch, created right before the work it
+        // serves so the finally below always reaps it. Right now that is the only kind of
+        // parallel work; if extraction is ever parallelized too (a different device: E: vs the
+        // live share), give it its own pool rather than sharing this one.
+        ExecutorService liveStatPool = opts.liveMaps().isEmpty() ? null : newLiveStatPool();
         try (HyperBackup hb = HyperBackup.open(archive)) {
             List<BackupVersion> vs = new ArrayList<>(hb.versions());
             vs.sort((a, b) -> {
@@ -399,9 +408,11 @@ public final class RestoreDeltas {
                 }
                 String folder = uniqueFolder(v, usedFolders);
                 stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        live, targetOwners, maxPathLen));
+                        live, targetOwners, maxPathLen, liveStatPool));
             }
             recovered = hb.recoveredChunks();
+        } finally {
+            shutdownExecutor(liveStatPool);
         }
         // best effort: remove the staging dir if every file was committed (or nothing was run)
         try {
@@ -422,7 +433,8 @@ public final class RestoreDeltas {
                                               List<String> shares,
                                               LiveCache live,
                                               Map<String, String> targetOwners,
-                                              int maxPathLen) throws IOException {
+                                              int maxPathLen,
+                                              ExecutorService liveStatPool) throws IOException {
         Path tsDir = opts.out().resolve(folder);
         VersionAgg agg = new VersionAgg();
         long versionStart = System.nanoTime();
@@ -434,18 +446,16 @@ public final class RestoreDeltas {
             List<ArchiveEntry> entries = hb.entries(share, v.id());
             Map<String, ArchiveEntry> cur = fileMap(entries);
             Map<String, ArchiveEntry> prev = prevByShare.get(share);
-            int shareCands = 0;
-            for (Map.Entry<String, ArchiveEntry> e : cur.entrySet()) {
-                ArchiveEntry old = prev == null ? null : prev.get(e.getKey());
-                ArchiveEntry curE = e.getValue();
-                // Change test = size + mtime only. Hyper Backup rewrites off_virtual_file (and
-                // ctime) for untouched files when it regenerates the metadata index - on a real
-                // archive that flagged ~449k of 766k files between two consecutive versions -
-                // so those fields must not drive the delta.
-                if (old != null && old.size() == curE.size() && old.mtimeSec() == curE.mtimeSec()) {
-                    continue; // untouched since the previous version
-                }
-                shareCands++;
+            List<ArchiveEntry> candidates = changedEntries(cur, prev);
+            // Warm the live-stat cache for the whole candidate batch up front: each stat is an
+            // independent, latency-bound round-trip to the live tree (an SMB share in practice),
+            // and stat'ing them one file at a time inside processFile dominated a fresh run. The
+            // stats are memoized, so the serial loop below reads them from cache. No-op when there
+            // is no pool (no live maps); a stat that fails is simply not cached and processFile's
+            // lazy call retries it, so a prefetch hiccup can never change a result.
+            live.prefetch(candidatePaths(candidates), liveStatPool);
+            int shareCands = candidates.size();
+            for (ArchiveEntry curE : candidates) {
                 agg.candidates++;
                 processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live, targetOwners,
                         maxPathLen);
@@ -464,6 +474,40 @@ public final class RestoreDeltas {
                 agg.skippedCorrupt, agg.bytes);
         progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
         return stat;
+    }
+
+    /**
+     * Entries of {@code cur} that changed since {@code prev} - new, or differing in size or
+     * mtime - in {@code cur}'s iteration order, so the serial process loop sees candidates in the
+     * same order an inline diff would. {@code prev == null} (the first processed version) makes
+     * every file a candidate.
+     *
+     * <p>Change test = size + mtime only. Hyper Backup rewrites off_virtual_file (and ctime) for
+     * untouched files when it regenerates the metadata index - on a real archive that flagged
+     * ~449k of 766k files between two consecutive versions - so those fields must not drive the
+     * delta.
+     */
+    private static List<ArchiveEntry> changedEntries(Map<String, ArchiveEntry> cur,
+                                                     Map<String, ArchiveEntry> prev) {
+        List<ArchiveEntry> out = new ArrayList<>();
+        for (Map.Entry<String, ArchiveEntry> e : cur.entrySet()) {
+            ArchiveEntry old = prev == null ? null : prev.get(e.getKey());
+            ArchiveEntry curE = e.getValue();
+            if (old != null && old.size() == curE.size() && old.mtimeSec() == curE.mtimeSec()) {
+                continue; // untouched since the previous version
+            }
+            out.add(curE);
+        }
+        return out;
+    }
+
+    /** The LiveCache key ({@code share/path}, exactly as processFile builds it) for each entry. */
+    private static List<String> candidatePaths(List<ArchiveEntry> candidates) {
+        List<String> out = new ArrayList<>(candidates.size());
+        for (ArchiveEntry e : candidates) {
+            out.add(e.share() + "/" + e.path());
+        }
+        return out;
     }
 
     /** Progress lines go to stdout and flush immediately (long runs are watched via logs). */
@@ -500,6 +544,38 @@ public final class RestoreDeltas {
             }
         }
         return out;
+    }
+
+    /**
+     * A small fixed pool for the latency-bound live-stat prefetch. SMB stats are pure I/O wait,
+     * so a couple of threads per core hide the network round-trips without oversubscribing the
+     * NAS or this machine (the cap matters on a resource-starved host - hundreds of threads would
+     * not help and would cost stack memory). Daemon threads so a bug can never keep the JVM
+     * alive; the run also shuts the pool down explicitly.
+     */
+    private static ExecutorService newLiveStatPool() {
+        int threads = Math.min(32, Math.max(8, Runtime.getRuntime().availableProcessors() * 2));
+        return Executors.newFixedThreadPool(threads, r -> {
+            Thread t = new Thread(r, "hbjava-live-stat");
+            t.setDaemon(true);
+            return t;
+        });
+    }
+
+    /** Shut a prefetch pool down without throwing: wait briefly for stragglers, then force. */
+    private static void shutdownExecutor(ExecutorService pool) {
+        if (pool == null) {
+            return;
+        }
+        pool.shutdown();
+        try {
+            if (!pool.awaitTermination(30, TimeUnit.SECONDS)) {
+                pool.shutdownNow();
+            }
+        } catch (InterruptedException ie) {
+            pool.shutdownNow();
+            Thread.currentThread().interrupt();
+        }
     }
 
     private static void processFile(HyperBackup hb, ArchiveEntry e, Path tsDir, Options opts,
@@ -746,6 +822,26 @@ public final class RestoreDeltas {
         /** How many distinct live paths were actually stat'd (everything else was a cache hit). */
         long statCount() {
             return statCount.get();
+        }
+
+        /**
+         * Stat the live counterparts of {@code archivePaths} concurrently, warming the cache so
+         * the serial process loop reads memoized values instead of issuing one latency-bound SMB
+         * round-trip per file. Each path is stat'd at most once; {@link #state} is exception-safe
+         * (a failed stat is memoized absent and the lazy call retries it), so any completion
+         * failure is swallowed rather than aborting the run over one bad path. Blocks until the
+         * whole batch is done. No-op without an executor (no live maps).
+         */
+        void prefetch(List<String> archivePaths, ExecutorService executor) {
+            if (executor == null || archivePaths.isEmpty()) {
+                return;
+            }
+            CompletableFuture<?>[] futures = new CompletableFuture<?>[archivePaths.size()];
+            for (int i = 0; i < archivePaths.size(); i++) {
+                String archivePath = archivePaths.get(i);
+                futures[i] = CompletableFuture.runAsync(() -> state(archivePath), executor);
+            }
+            CompletableFuture.allOf(futures).exceptionally(t -> null).join();
         }
     }
 

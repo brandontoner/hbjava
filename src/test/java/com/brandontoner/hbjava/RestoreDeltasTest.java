@@ -371,6 +371,40 @@ class RestoreDeltasTest {
     }
 
     @Test
+    void parallelLivePrefetchKeepsDedupDecisionsCorrect(@TempDir Path tmp) throws Exception {
+        // One version means every file is a candidate, so the whole batch goes through the
+        // parallel live-stat prefetch. Mix live-identical (byte-scan), size-mismatch and
+        // no-live-copy counterparts: prefetching must not change any dedup decision.
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live);
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of(
+                        "a.txt", List.of(b("AAAA")),
+                        "b.txt", List.of(b("BBBB")),
+                        "c.txt", List.of(b("CCCC")),
+                        "d.txt", List.of(b("DDDD"))))));
+        Files.write(live.resolve("a.txt"), b("AAAA")); // identical -> live-skip (byte-scan)
+        Files.write(live.resolve("c.txt"), b("XX"));   // different size -> extract
+        Files.write(live.resolve("d.txt"), b("DDDD")); // identical -> live-skip (byte-scan)
+        // b.txt deliberately has no live copy -> extract
+
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, new RestoreDeltas.Options(
+                out, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, true, false));
+
+        assertEquals(2, r.totalExtracted(), "b (no live) and c (size differs) extract");
+        assertEquals(2, r.totalSkippedLive(), "a and d match the live tree byte-for-byte");
+        Path tsDir = out.resolve(folder(T1));
+        assertEquals("BBBB", Files.readString(tsDir.resolve("db_staging/b.txt")));
+        assertEquals("CCCC", Files.readString(tsDir.resolve("db_staging/c.txt")));
+        assertFalse(Files.exists(tsDir.resolve("db_staging/a.txt")),
+                "live-identical a must not be written");
+        assertFalse(Files.exists(tsDir.resolve("db_staging/d.txt")),
+                "live-identical d must not be written");
+    }
+
+    @Test
     void wholeFileDedupEntriesAreSkippedNotFatal(@TempDir Path tmp) throws Exception {
         // Real archives contain whole-file dedup entries: version_list rows with a NEGATIVE
         // off_virtual_file whose content lives whole in Pool/file_pool (brandon-nas_1.hbk has
