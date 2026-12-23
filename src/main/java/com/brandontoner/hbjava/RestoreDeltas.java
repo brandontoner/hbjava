@@ -452,22 +452,35 @@ public final class RestoreDeltas {
             Map<String, ArchiveEntry> prev = prevByShare.get(share);
             List<ArchiveEntry> candidates = changedEntries(cur, prev);
             int shareCands = candidates.size();
-            // Warm the live-stat cache in bounded windows: each stat is an independent,
-            // latency-bound round-trip to the live tree (an SMB share in practice), and stat'ing
-            // them one file at a time inside processFile dominated a fresh run. Windows keep the
-            // in-flight futures/paths bounded (a single share can be 1.5M entries) while each
-            // window's stats still run in parallel on the pool. The stats are memoized, so the
-            // serial process loop reads them from cache. No-op when there is no pool (no live
-            // maps); a stat that fails is simply not cached and processFile's lazy call retries
-            // it, so a prefetch hiccup can never change a result.
+            // Warm the live-stat cache in bounded windows and overlap it with processing: each stat
+            // is an independent, latency-bound round-trip to the live tree (an SMB share in
+            // practice), and stat'ing them one file at a time inside processFile dominated a fresh
+            // run. Windows keep the in-flight futures/paths bounded (a single share can be 1.5M
+            // entries) while each window's stats run in parallel on the pool. The prefetch for the
+            // NEXT window is kicked off before the current window is processed, so stat'ing
+            // overlaps with the previous window's (often much slower) extract/scan instead of the
+            // two phases strictly alternating. Stats are memoized, so the process loop reads them
+            // from cache. No-op when there is no pool (no live maps); a stat that fails is simply
+            // not cached and processFile's lazy call retries it, so a prefetch hiccup can never
+            // change a result.
+            CompletableFuture<Void> windowStats = live.prefetch(
+                    candidatePaths(candidates.subList(0, Math.min(LIVE_PREFETCH_WINDOW, shareCands))),
+                    liveStatPool);
             for (int start = 0; start < shareCands; start += LIVE_PREFETCH_WINDOW) {
                 List<ArchiveEntry> window = candidates.subList(
                         start, Math.min(start + LIVE_PREFETCH_WINDOW, shareCands));
-                // Join now, before this window's process loop, so processFile reads memoized
-                // stats instead of racing the prefetch (a lazy state() call would stat the same
-                // path a second time). Holding this future across windows is what a later step
-                // uses to pipeline prefetch against processing.
-                live.prefetch(candidatePaths(window), liveStatPool).join();
+                // Kick off the NEXT window's prefetch now so it overlaps with processing this one;
+                // windowStats still refers to THIS window. At most two windows are in flight.
+                int nextStart = start + LIVE_PREFETCH_WINDOW;
+                CompletableFuture<Void> nextWindowStats = nextStart < shareCands
+                        ? live.prefetch(candidatePaths(candidates.subList(nextStart,
+                                Math.min(nextStart + LIVE_PREFETCH_WINDOW, shareCands))), liveStatPool)
+                        : CompletableFuture.completedFuture(null);
+                // Block on THIS window's stats before processing it so processFile reads memoized
+                // values instead of racing the prefetch (a lazy state() call would stat the same
+                // path a second time). The next window's stats have been running since the previous
+                // iteration, so this join usually returns immediately.
+                windowStats.join();
                 for (ArchiveEntry curE : window) {
                     agg.candidates++;
                     processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live,
@@ -477,6 +490,7 @@ public final class RestoreDeltas {
                                 agg.candidates, (System.nanoTime() - versionStart) / 1e9));
                     }
                 }
+                windowStats = nextWindowStats;
             }
             prevByShare.put(share, cur);
             progress(String.format("[%s] %s: %d entries listed in %.1fs, %d candidates",
