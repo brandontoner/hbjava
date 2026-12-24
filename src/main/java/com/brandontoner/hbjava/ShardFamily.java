@@ -9,7 +9,6 @@ import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.regex.Matcher;
@@ -32,7 +31,8 @@ import java.util.stream.Stream;
  * therefore walks the whole tree and matches {@code <N>.idx[.<gen>]} at any depth; a shard's
  * logical offset is always {@code id * SHARD_SIZE} no matter where its file lives.
  *
- * <p>Not thread-safe; one instance is used by one {@link HyperBackup} on one thread.
+ * <p>Safe for concurrent reads once constructed: shard handles are managed by a lease-based LRU
+ * ({@link LeaseCache}) that never closes a handle while a lease on it is still open.
  */
 final class ShardFamily implements Closeable {
 
@@ -54,21 +54,8 @@ final class ShardFamily implements Closeable {
     private final long[] sizes;              // SHARD_SIZE except the last shard, which is its real size
     private final long total;
 
-    private final LinkedHashMap<Integer, FileChannel> open =
-            new LinkedHashMap<>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, FileChannel> eldest) {
-                    if (size() > MAX_OPEN) {
-                        try {
-                            eldest.getValue().close();
-                        } catch (IOException ignored) {
-                            // best effort; the handle will be reclaimed by the OS
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-            };
+    private final LeaseCache<Integer, FileChannel> openCache =
+            new LeaseCache<>(MAX_OPEN, this::openShardFile);
 
     ShardFamily(Path dir) throws IOException {
         this.dir = dir;
@@ -172,9 +159,11 @@ final class ShardFamily implements Closeable {
             if (take <= 0) {
                 break;
             }
-            FileChannel fh = openShard(pos);
             byte[] buf = new byte[take];
-            int got = readFully(fh, buf, take, cur - st);
+            int got = 0;
+            try (var lease = openCache.lease(pos)) {
+                got = readFully(lease.value(), buf, take, cur - st);
+            }
             if (got < take) {
                 break; // short shard (truncated copy?): stop rather than misalign
             }
@@ -198,13 +187,9 @@ final class ShardFamily implements Closeable {
         return ByteBuffer.wrap(r).getLong();
     }
 
-    private FileChannel openShard(int pos) throws IOException {
-        FileChannel fh = open.get(pos);
-        if (fh == null) {
-            fh = FileChannel.open(files.get(pos), StandardOpenOption.READ);
-            open.put(pos, fh);
-        }
-        return fh;
+    /** Opens the shard file for {@code pos}; this is the {@link LeaseCache} opener, so no caching here. */
+    private FileChannel openShardFile(int pos) throws IOException {
+        return FileChannel.open(files.get(pos), StandardOpenOption.READ);
     }
 
     static int readFully(FileChannel ch, byte[] buf, int len, long pos) throws IOException {
@@ -221,19 +206,6 @@ final class ShardFamily implements Closeable {
 
     @Override
     public void close() throws IOException {
-        IOException first = null;
-        for (FileChannel fh : open.values()) {
-            try {
-                fh.close();
-            } catch (IOException e) {
-                if (first == null) {
-                    first = e;
-                }
-            }
-        }
-        open.clear();
-        if (first != null) {
-            throw first;
-        }
+        openCache.close();
     }
 }

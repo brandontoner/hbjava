@@ -9,10 +9,9 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
-import java.util.HashMap;
-import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.TreeSet;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.zip.CRC32;
 
@@ -36,17 +35,21 @@ final class ChunkReader implements Closeable {
     private static final int MAX_OPEN_BUCKETS = 64;
     private static final int MAX_INDIRECTIONS = 16;
 
-    private record Bucket(byte[] index, int recordSize, FileChannel data) {
+    private record Bucket(byte[] index, int recordSize, FileChannel data) implements Closeable {
+        @Override
+        public void close() throws IOException {
+            data.close();
+        }
     }
 
     private final ShardFamily virtualFile;
     private final ShardFamily chunkIndex;
     private final Map<Integer, Path> fileChunkDirs;
-    private final Map<Integer, ShardFamily> fileChunks = new HashMap<>();
+    private final Map<Integer, ShardFamily> fileChunks = new ConcurrentHashMap<>();
     private final Path pool;
     private final boolean storedFirst;
     private final CryptoProvider crypto; // nullable; Phase 2
-    private final Map<Integer, Integer> bucketKeyIndex = new HashMap<>(); // encrypted archives only
+    private final Map<Integer, Integer> bucketKeyIndex = new ConcurrentHashMap<>(); // encrypted archives only
 
     /** Upper bound on a single chunk's decompressed size when attempting CRC-field recovery.
      *  Real chunks are far smaller; this only stops a garbage {@code ulen} from driving an OOM
@@ -55,21 +58,8 @@ final class ChunkReader implements Closeable {
 
     private final AtomicLong recoveredChunks = new AtomicLong();
 
-    private final LinkedHashMap<Integer, Bucket> buckets =
-            new LinkedHashMap<>(16, 0.75f, true) {
-                @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, Bucket> eldest) {
-                    if (size() > MAX_OPEN_BUCKETS) {
-                        try {
-                            eldest.getValue().data().close();
-                        } catch (IOException ignored) {
-                            // best effort
-                        }
-                        return true;
-                    }
-                    return false;
-                }
-            };
+    private final LeaseCache<Integer, Bucket> buckets =
+            new LeaseCache<>(MAX_OPEN_BUCKETS, this::openBucket);
 
     ChunkReader(ShardFamily virtualFile, ShardFamily chunkIndex, Map<Integer, Path> fileChunkDirs,
                 Path pool, boolean storedFirst, CryptoProvider crypto) {
@@ -166,9 +156,19 @@ final class ChunkReader implements Closeable {
 
     /** Read, verify and (for encrypted archives) decrypt one chunk payload. */
     private byte[] readChunk(int bucketId, int bucketIndexOffset, boolean verify) throws IOException {
-        Bucket b = bucket(bucketId);
+        try (var lease = buckets.lease(bucketId)) {
+            return readChunkFrom(lease.value(), bucketId, bucketIndexOffset, verify);
+        }
+    }
+
+    /**
+     * Read and decode one chunk from an already-leased bucket. The bucket is pinned for the
+     * duration of the call (see {@link #readChunk}), so its index and payload channel are safe to
+     * read here. Split out from {@link #readChunk} so the lease/LRU lifecycle stays separate from
+     * the verify-and-decode logic.
+     */
+    private byte[] readChunkFrom(Bucket b, int bucketId, int boff, boolean verify) throws IOException {
         int n = b.recordSize();
-        int boff = bucketIndexOffset;
         if (boff < 0 || boff + n > b.index().length) {
             throw new CorruptDataException("bucket " + bucketId + " index truncated at " + boff);
         }
@@ -272,19 +272,15 @@ final class ChunkReader implements Closeable {
                     + "; this archive has file_chunk ids " + new TreeSet<>(fileChunkDirs.keySet())
                     + ")");
         }
-        fc = new ShardFamily(dir);
-        fileChunks.put(shard, fc);
-        return fc;
-    }
-
-    private Bucket bucket(int bucketId) throws IOException {
-        Bucket b = buckets.get(bucketId);
-        if (b != null) {
-            return b;
+        synchronized (fileChunks) {
+            fc = fileChunks.get(shard);
+            if (fc != null) {
+                return fc;
+            }
+            fc = new ShardFamily(dir);
+            fileChunks.put(shard, fc);
+            return fc;
         }
-        b = openBucket(bucketId);
-        buckets.put(bucketId, b);
-        return b;
     }
 
     private Bucket openBucket(int bucketId) throws IOException {
@@ -351,16 +347,13 @@ final class ChunkReader implements Closeable {
             }
         }
         fileChunks.clear();
-        for (Bucket b : buckets.values()) {
-            try {
-                b.data().close();
-            } catch (IOException e) {
-                if (first == null) {
-                    first = e;
-                }
+        try {
+            buckets.close();
+        } catch (IOException e) {
+            if (first == null) {
+                first = e;
             }
         }
-        buckets.clear();
         if (first != null) {
             throw first;
         }
