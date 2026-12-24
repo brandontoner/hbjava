@@ -30,6 +30,7 @@ import java.util.Map;
 import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -396,6 +397,12 @@ public final class RestoreDeltas {
         // reserved-name and %XX edges) must never silently overwrite each other. Per-run memory,
         // ~1.5M entries on a full archive - cheap next to the dedup hash set.
         Map<String, String> targetOwners = new ConcurrentHashMap<>();
+        // Serializes every hb.extract across the file tasks: HyperBackup holds ONE shared
+        // ChunkReader (a seek+read RandomAccessFile, plain HashMaps, an LRU bucket cache) that
+        // is not thread-safe, so concurrent decodes would corrupt reads. The stats and
+        // skip/extract decisions run in parallel off the common pool; decodes funnel through
+        // this lock. (Making ChunkReader itself thread-safe would remove this - option B.)
+        Object extractLock = new Object();
         long recovered = 0;
         int resumedVersions = 0;
         // One pool for the latency-bound live-stat prefetch, created right before the work it
@@ -498,7 +505,8 @@ public final class RestoreDeltas {
                     continue;
                 }
                 VersionStat stat = processVersion(hb, p.v(), p.folder(), opts, extractedHashes,
-                        prevByShare, shares, live, targetOwners, maxPathLen, liveStatPool).join();
+                        prevByShare, shares, live, targetOwners, maxPathLen, liveStatPool,
+                        extractLock).join();
                 stats.add(stat);
                 writeResumeMarker(opts, resumeFingerprint, p.v(), p.folder(), stat);
             }
@@ -530,7 +538,8 @@ public final class RestoreDeltas {
                                               LiveCache live,
                                               Map<String, String> targetOwners,
                                               int maxPathLen,
-                                              ExecutorService liveStatPool) throws IOException {
+                                              ExecutorService liveStatPool,
+                                              Object extractLock) throws IOException {
         Path tsDir = opts.out().resolve(folder);
         VersionAgg agg = new VersionAgg();
         long versionStart = System.nanoTime();
@@ -573,14 +582,47 @@ public final class RestoreDeltas {
                 // path a second time). The next window's stats have been running since the previous
                 // iteration, so this join usually returns immediately.
                 windowStats.join();
+                // Each candidate becomes a task on the fork-join common pool: the stats and
+                // skip/extract decisions (the Files.isRegularFile hotspot the profiler flagged)
+                // run in parallel, while hb.extract funnels through extractLock so the shared
+                // ChunkReader is only ever decoded by one thread. allOf bounds this window, and
+                // the next window's prefetch (kicked off above) overlaps with it. A fatal error
+                // in any task fails this window's join (and thus the version); under SKIP,
+                // processFile absorbs corruption internally so this never trips.
+                List<CompletableFuture<Void>> fileFutures = new ArrayList<>(window.size());
                 for (ArchiveEntry curE : window) {
                     agg.candidates.incrementAndGet();
-                    processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live,
-                            targetOwners, maxPathLen);
+                    fileFutures.add(CompletableFuture.runAsync(() -> {
+                        try {
+                            processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(),
+                                    live, targetOwners, maxPathLen, extractLock);
+                        } catch (IOException ex) {
+                            throw new CompletionException(ex);
+                        }
+                    }));
                     if (agg.candidates.get() % 2000 == 0) {
                         progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
                                 agg.candidates.get(), (System.nanoTime() - versionStart) / 1e9));
                     }
+                }
+                try {
+                    CompletableFuture.allOf(fileFutures.toArray(new CompletableFuture[0])).join();
+                } catch (CompletionException ce) {
+                    Throwable cause = ce;
+                    while (cause instanceof CompletionException
+                            && ((CompletionException) cause).getCause() != null) {
+                        cause = cause.getCause();
+                    }
+                    if (cause instanceof IOException ioe) {
+                        throw ioe; // keep the throws-IOException contract run() expects
+                    }
+                    if (cause instanceof RuntimeException re) {
+                        throw re;
+                    }
+                    if (cause instanceof Error err) {
+                        throw err;
+                    }
+                    throw ce;
                 }
                 windowStats = nextWindowStats;
             }
@@ -706,7 +748,7 @@ public final class RestoreDeltas {
     private static void processFile(HyperBackup hb, ArchiveEntry e, Path tsDir, Options opts,
                                     Set<String> extractedHashes, VersionAgg agg, int versionId,
                                     LiveCache live, Map<String, String> targetOwners,
-                                    int maxPathLen)
+                                    int maxPathLen, Object extractLock)
             throws IOException {
         Long ovf = e.virtualFileOffset();
         if (ovf == null || ovf < 0) {
@@ -791,7 +833,7 @@ public final class RestoreDeltas {
             if (sizeMatch) {
                 // Same size but mtime differs (or --exact-live): settle it with a byte scan.
                 Path liveFile = livePathFor(opts.liveMaps(), archivePath);
-                if (liveFile != null && identicalToLive(hb, e, liveFile)) {
+                if (liveFile != null && identicalToLive(hb, e, liveFile, extractLock)) {
                     agg.skippedLive.incrementAndGet();
                     if (opts.verbose()) {
                         System.out.println("skip (live-identical, byte-scan): " + archivePath);
@@ -821,7 +863,9 @@ public final class RestoreDeltas {
         byte[] hash;
         try (OutputStream raw = Files.newOutputStream(staged);
              HashingOutputStream hos = new HashingOutputStream(raw)) {
-            hb.extract(e, hos);
+            synchronized (extractLock) {
+                hb.extract(e, hos);
+            }
             hash = hos.digest();
         } catch (CorruptDataException cd) {
             // The archive's own checksums disagree with the data (damaged pool/index, or a
@@ -867,7 +911,8 @@ public final class RestoreDeltas {
      * here), then both streams are compared in parallel, stopping at the first mismatch. A live
      * file that cannot be read, or that vanished, counts as "not identical".
      */
-    private static boolean identicalToLive(HyperBackup hb, ArchiveEntry e, Path live) {
+    private static boolean identicalToLive(HyperBackup hb, ArchiveEntry e, Path live,
+                                           Object extractLock) {
         if (e.size() == 0) {
             try {
                 return Files.size(live) == 0;
@@ -886,7 +931,9 @@ public final class RestoreDeltas {
         try (InputStream in = Files.newInputStream(live)) {
             ComparatorStream cmp = new ComparatorStream(in);
             try {
-                hb.extract(e, cmp);
+                synchronized (extractLock) {
+                    hb.extract(e, cmp);
+                }
             } catch (MismatchException mismatch) {
                 return false;
             }
