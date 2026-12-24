@@ -2,9 +2,11 @@
 
 Read this first when starting a new chat. Last updated: 2026-12-23 (RestoreDeltas
 live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor +
-the `--stat-threads` knob + **version-level resume** (`5019fa9`, `.hbjava-state` markers)
-landed, 46/46 green; next step is measuring the stat-vs-extract balance on a real run,
-see the ACTIVE section below. Previous
+the `--stat-threads` knob + **version-level resume** (`5019fa9`, `.hbjava-state` markers) +
+**async per-file processing** (`e7fcef3`: file tasks on the fork-join common pool, extraction
+serialized on a run-scoped lock; thread-safety prep `6040d2f`) landed, 46/46 green; next step
+is measuring the stat-vs-extract balance on a real run, then optionally making `ChunkReader`
+itself thread-safe for parallel extraction (option B). See the ACTIVE section below. Previous
 milestone: version-495 `295.mkv` NoSuchFileException
 investigation **RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file
 fully recoverable; hardening `8c56d3e`, shard fan-out fix `1f00518`).
@@ -60,12 +62,18 @@ devices ⇒ stat threads and extraction don't contend; more stat threads overlap
 | `4f21391` | **chaining/pipelining**: window N+1's prefetch is kicked off before window N's join, so stats run on the pool while the main thread extracts/scans the previous window. ≤2 windows in flight; the per-window join still precedes that window's process loop, so `processFile` reads memoized stats — no racing, dedup decisions unchanged |
 | `02efb96` | **`--stat-threads N` knob**: `Options.statThreads` (12th component; the three delegating ctors pass 0 = auto), `parseArgs` validates positive, `newLiveStatPool(int)` overrides the formula when > 0. New test pins identical dedup decisions vs the default-pool run |
 | `5019fa9` | **version-level resume**: completed version folders recorded in `<out>/.hbjava-state/v<id>.done` (folder + options fingerprint + counts, written atomically after the version's last file commits); a re-run skips versions whose marker matches the fingerprint and whose folder is still on disk, so an interrupted restore re-walks only the incomplete tail (floor = one baseline DB read). Fingerprint = archive + `--live`/`--exact-live`/`--no-self-dedup` (range flags excluded). `--force` ignores markers; dry-run neither reads nor writes them. `Result.resumedVersions` added; `SynthArchive.V` gains per-file mtime overrides. Tests 42→46 |
+| `6040d2f` | **async prep — thread-safe shared state**: `VersionAgg` counters → `AtomicInteger`/`AtomicLong`; `extractedHashes` → `ConcurrentHashMap.newKeySet()`; `resolveTargetCollision` check-then-act → atomic `putIfAbsent` claim (two concurrent case-colliding files can no longer both keep the clean name and overwrite each other). Behavior-preserving (walk still serial), 46/46 green |
+| `e7fcef3` | **async per-file processing (option A)**: each candidate becomes a `runAsync` task on the fork-join common pool — the stats + skip/extract decisions (the `Files.isRegularFile` hotspot) run in parallel, while every `hb.extract` funnels through a run-scoped `extractLock` so the shared non-thread-safe `ChunkReader` decodes on one thread only. Versions stay sequential (diff chain via `prevByShare`); the 8192-file prefetch windows are kept and `allOf().join()` bounds each window; the next window's prefetch overlaps. `IOException` wrapped in `CompletionException` per task, unwrapped at the join so `processVersion`'s contract + `run()`'s abort are unchanged. Dedup counts stay deterministic (only *which* of two identical/colliding files wins is now non-deterministic). 46/46 green |
 
 Current pipeline: `run()` → serial version loop → `processVersion()` (future) → per
-share: windowed prefetch (chained, ≤2 in flight) → serial `processFile()` per candidate.
-`LiveCache.state()` memoizes (absent results included); a failed prefetch stat is simply
-uncached and `processFile`'s lazy call retries it, so a prefetch hiccup can never change
-a result.
+share: windowed prefetch (chained, ≤2 in flight) → **parallel `processFile()` tasks on the
+fork-join common pool** (`runAsync` + `allOf().join()` per window), with `hb.extract`
+serialized on a run-scoped `extractLock` (the shared `ChunkReader` is not thread-safe; E:
+write throughput already saturates one thread, so parallel decodes would add contention, not
+speed — the async win is hiding stat latency off the main thread). `LiveCache.state()`
+memoizes (absent results included) and is prefetched before its window runs, so `state()` is
+a pure cache-hit inside file tasks; a failed prefetch stat is simply uncached and
+`processFile`'s lazy call retries it, so a prefetch hiccup can never change a result.
 
 Parked: `git stash@{0}` = timing instrumentation (shelved when pivoting to the CF
 refactor). Pop it if per-phase timing is needed.
@@ -77,11 +85,18 @@ refactor). Pop it if per-phase timing is needed.
    Pipelining can't lower the stat floor — it only hides process time behind stats; if
    stats still dominate afterward, the lever is more parallelism, not overlap. The
    parked stash has instrumentation.
-2. **Bigger structural step (later; user floated "different threadpools for different
-   usecases"):** parallelize `processFile` on its own extraction pool. Prereqs:
-   `VersionAgg` counters atomic, `extractedHashes` a concurrent set; collision-rename
-   ordering becomes non-deterministic for case-only name clashes (edge case). A code
-   comment already reserves a separate pool for this.
+2. **Option B — make `ChunkReader` itself thread-safe for parallel extraction (DEFERRED;
+   user: "work on B later, or use memory mapped files if thats easier").** `e7fcef3`
+   parallelizes everything *except* `hb.extract` (serialized on `extractLock` because
+   `ChunkReader` holds one shared seek+read `RandomAccessFile`, plain `HashMap`s, and an LRU
+   `LinkedHashMap` bucket cache — none thread-safe). True parallel extraction needs
+   positional `FileChannel.read(buf, pos)` instead of seek+read, concurrent maps, a safe LRU
+   — or memory-mapped files. Note it likely won't speed up the restore anyway (E: write
+   throughput is the ceiling); per-version `HyperBackup` instances don't help either (N× open
+   handles, same ceiling). The old prereqs (`VersionAgg` atomic, concurrent `extractedHashes`)
+   are already done in `6040d2f`. Tuning option if stat overlap looks shallow: the file tasks
+   currently run on `ForkJoinPool.commonPool()` (procs-1 threads, per the user's ask); a
+   dedicated larger pool would pipeline more stats concurrently.
 3. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
    <8192 files, so they exercise only the single-window path; correctness is robust
    regardless (lazy `state()` retry), but the overlap bookkeeping is untested.
