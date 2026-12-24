@@ -1,9 +1,10 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-22 (RestoreDeltas
+Read this first when starting a new chat. Last updated: 2026-12-23 (RestoreDeltas
 live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor +
-the `--stat-threads` knob landed through `02efb96`, 42/42 green; next step is measuring
-the stat-vs-extract balance on a real run, see the ACTIVE section below. Previous
+the `--stat-threads` knob + **version-level resume** (`5019fa9`, `.hbjava-state` markers)
+landed, 46/46 green; next step is measuring the stat-vs-extract balance on a real run,
+see the ACTIVE section below. Previous
 milestone: version-495 `295.mkv` NoSuchFileException
 investigation **RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file
 fully recoverable; hardening `8c56d3e`, shard fan-out fix `1f00518`).
@@ -26,7 +27,7 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 42/42 pass (19 `HyperBackupTest` + 1 `MainTest` + 22 `RestoreDeltasTest`,
+`./gradlew test` → 46/46 pass (19 `HyperBackupTest` + 1 `MainTest` + 26 `RestoreDeltasTest`,
 zero skipped). Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
 4095 shards fan their overflow into `<family>/<n>/`, so the old flat scan read every chunk key
 ≥ 4096 × 8 MiB as corrupt — the user's version-515 `short chunk_index record` cluster; verified
@@ -49,7 +50,7 @@ I/O topology (confirmed 2026-12-22): `Z:` = `\\Brandon-win-nas\d`, a **network S
 on a separate machine**; extraction writes to local `E:` (Storage Space). Different
 devices ⇒ stat threads and extraction don't contend; more stat threads overlap for free.
 
-### Landed (all pushed to `origin/main`, 42/42 green after each step)
+### Landed (all pushed to `origin/main`, 46/46 green after each step)
 
 | commit | what |
 |---|---|
@@ -58,6 +59,7 @@ devices ⇒ stat threads and extraction don't contend; more stat threads overlap
 | `41c9a4b` | `processVersion → CompletableFuture<VersionStat>`, `prefetch → CompletableFuture<Void>`; callers `join()`. Purely structural — `processFile` deliberately left `void` until it actually runs off-thread |
 | `4f21391` | **chaining/pipelining**: window N+1's prefetch is kicked off before window N's join, so stats run on the pool while the main thread extracts/scans the previous window. ≤2 windows in flight; the per-window join still precedes that window's process loop, so `processFile` reads memoized stats — no racing, dedup decisions unchanged |
 | `02efb96` | **`--stat-threads N` knob**: `Options.statThreads` (12th component; the three delegating ctors pass 0 = auto), `parseArgs` validates positive, `newLiveStatPool(int)` overrides the formula when > 0. New test pins identical dedup decisions vs the default-pool run |
+| `5019fa9` | **version-level resume**: completed version folders recorded in `<out>/.hbjava-state/v<id>.done` (folder + options fingerprint + counts, written atomically after the version's last file commits); a re-run skips versions whose marker matches the fingerprint and whose folder is still on disk, so an interrupted restore re-walks only the incomplete tail (floor = one baseline DB read). Fingerprint = archive + `--live`/`--exact-live`/`--no-self-dedup` (range flags excluded). `--force` ignores markers; dry-run neither reads nor writes them. `Result.resumedVersions` added; `SynthArchive.V` gains per-file mtime overrides. Tests 42→46 |
 
 Current pipeline: `run()` → serial version loop → `processVersion()` (future) → per
 share: windowed prefetch (chained, ≤2 in flight) → serial `processFile()` per candidate.
@@ -83,6 +85,9 @@ refactor). Pop it if per-phase timing is needed.
 3. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
    <8192 files, so they exercise only the single-window path; correctness is robust
    regardless (lazy `state()` retry), but the overlap bookkeeping is untested.
+4. **Resume follow-up (deferred from `5019fa9`):** make the prefetch output-aware so a
+   version that was mid-flight when a run died stops over-statting its already-extracted
+   candidates. Core resume is done; this only trims the one in-progress version's stat cost.
 
 ### Conventions that kept runs clean
 
