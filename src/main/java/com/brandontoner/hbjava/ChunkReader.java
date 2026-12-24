@@ -3,10 +3,11 @@ package com.brandontoner.hbjava;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.Arrays;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -35,7 +36,7 @@ final class ChunkReader implements Closeable {
     private static final int MAX_OPEN_BUCKETS = 64;
     private static final int MAX_INDIRECTIONS = 16;
 
-    private record Bucket(byte[] index, int recordSize, RandomAccessFile data) {
+    private record Bucket(byte[] index, int recordSize, FileChannel data) {
     }
 
     private final ShardFamily virtualFile;
@@ -197,16 +198,15 @@ final class ChunkReader implements Closeable {
             // Guard the recovery path against a garbage prefix: the payload must fit inside the
             // bucket file and the decompressed size must stay allocatable, otherwise refuse to
             // chase a corrupt record (and risk an OOM on a bogus length) instead of trying to read.
-            long bucketLen = b.data().length();
+            long bucketLen = b.data().size();
             if (off < 0 || off + clen > bucketLen || ulen > MAX_RECOVERY_DECOMPRESSED) {
                 throw new CorruptDataException("bucket index CRC32 mismatch b" + bucketId + "@" + boff
                         + " with implausible fields (off=" + off + " clen=" + clen + " ulen=" + ulen
                         + " bucketLen=" + bucketLen + ") - not recoverable");
             }
         }
-        b.data().seek(off);
         byte[] raw = new byte[clen];
-        int got = ShardFamily.readFully(b.data(), raw, clen);
+        int got = ShardFamily.readFully(b.data(), raw, clen, off);
         if (got < clen) {
             throw new CorruptDataException("bucket " + bucketId + " payload truncated at " + off);
         }
@@ -334,7 +334,7 @@ final class ChunkReader implements Closeable {
                     + ".index but no " + name + ".bucket - the bucket payload is missing"
                     + " (archive truncated or damaged)", e);
         }
-        RandomAccessFile data = new RandomAccessFile(dataPath.toFile(), "r");
+        FileChannel data = FileChannel.open(dataPath, StandardOpenOption.READ);
         return new Bucket(idx, recordSize, data);
     }
 

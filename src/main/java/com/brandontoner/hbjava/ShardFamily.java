@@ -2,10 +2,11 @@ package com.brandontoner.hbjava;
 
 import java.io.Closeable;
 import java.io.IOException;
-import java.io.RandomAccessFile;
 import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
@@ -53,10 +54,10 @@ final class ShardFamily implements Closeable {
     private final long[] sizes;              // SHARD_SIZE except the last shard, which is its real size
     private final long total;
 
-    private final LinkedHashMap<Integer, RandomAccessFile> open =
+    private final LinkedHashMap<Integer, FileChannel> open =
             new LinkedHashMap<>(16, 0.75f, true) {
                 @Override
-                protected boolean removeEldestEntry(Map.Entry<Integer, RandomAccessFile> eldest) {
+                protected boolean removeEldestEntry(Map.Entry<Integer, FileChannel> eldest) {
                     if (size() > MAX_OPEN) {
                         try {
                             eldest.getValue().close();
@@ -122,8 +123,8 @@ final class ShardFamily implements Closeable {
 
         // Header lives at stream offset 0, i.e. the start of the lowest-numbered shard.
         byte[] header = new byte[HEADER_SIZE];
-        try (RandomAccessFile fh = new RandomAccessFile(files.get(0).toFile(), "r")) {
-            int got = readFully(fh, header, HEADER_SIZE);
+        try (FileChannel fh = FileChannel.open(files.get(0), StandardOpenOption.READ)) {
+            int got = readFully(fh, header, HEADER_SIZE, 0);
             if (got < HEADER_SIZE) {
                 throw new UnsupportedArchiveException(dir + ": shard 0 is shorter than its header");
             }
@@ -171,10 +172,9 @@ final class ShardFamily implements Closeable {
             if (take <= 0) {
                 break;
             }
-            RandomAccessFile fh = openShard(pos);
-            fh.seek(cur - st);
+            FileChannel fh = openShard(pos);
             byte[] buf = new byte[take];
-            int got = readFully(fh, buf, take);
+            int got = readFully(fh, buf, take, cur - st);
             if (got < take) {
                 break; // short shard (truncated copy?): stop rather than misalign
             }
@@ -198,19 +198,19 @@ final class ShardFamily implements Closeable {
         return ByteBuffer.wrap(r).getLong();
     }
 
-    private RandomAccessFile openShard(int pos) throws IOException {
-        RandomAccessFile fh = open.get(pos);
+    private FileChannel openShard(int pos) throws IOException {
+        FileChannel fh = open.get(pos);
         if (fh == null) {
-            fh = new RandomAccessFile(files.get(pos).toFile(), "r");
+            fh = FileChannel.open(files.get(pos), StandardOpenOption.READ);
             open.put(pos, fh);
         }
         return fh;
     }
 
-    static int readFully(RandomAccessFile fh, byte[] buf, int len) throws IOException {
+    static int readFully(FileChannel ch, byte[] buf, int len, long pos) throws IOException {
         int got = 0;
         while (got < len) {
-            int n = fh.read(buf, got, len - got);
+            int n = ch.read(ByteBuffer.wrap(buf, got, len - got), pos + got);
             if (n < 0) {
                 break;
             }
@@ -222,7 +222,7 @@ final class ShardFamily implements Closeable {
     @Override
     public void close() throws IOException {
         IOException first = null;
-        for (RandomAccessFile fh : open.values()) {
+        for (FileChannel fh : open.values()) {
             try {
                 fh.close();
             } catch (IOException e) {
