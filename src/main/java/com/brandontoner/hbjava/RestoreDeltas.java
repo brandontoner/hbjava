@@ -34,6 +34,7 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicLong;
 
 /**
@@ -386,7 +387,10 @@ public final class RestoreDeltas {
                     resumeMarkers.size(), opts.out().resolve(STATE_DIR)));
         }
         List<VersionStat> stats = new ArrayList<>();
-        Set<String> extractedHashes = new HashSet<>();
+        // Concurrent: async file tasks add to this set off the fork-join pool. A plain HashSet
+        // would corrupt or lose entries under concurrent add; newKeySet().add is atomic, so
+        // exactly one of two identical-content files wins the write (the safe direction).
+        Set<String> extractedHashes = ConcurrentHashMap.newKeySet();
         // Target path (lowercased) -> owning archive path, for the collision backstop: two
         // archive entries that sanitize to the same Windows path (case-only differences, the
         // reserved-name and %XX edges) must never silently overwrite each other. Per-run memory,
@@ -570,12 +574,12 @@ public final class RestoreDeltas {
                 // iteration, so this join usually returns immediately.
                 windowStats.join();
                 for (ArchiveEntry curE : window) {
-                    agg.candidates++;
+                    agg.candidates.incrementAndGet();
                     processFile(hb, curE, tsDir, opts, extractedHashes, agg, v.id(), live,
                             targetOwners, maxPathLen);
-                    if (agg.candidates % 2000 == 0) {
+                    if (agg.candidates.get() % 2000 == 0) {
                         progress(String.format("  ... %d candidates processed (%.0fs elapsed)",
-                                agg.candidates, (System.nanoTime() - versionStart) / 1e9));
+                                agg.candidates.get(), (System.nanoTime() - versionStart) / 1e9));
                     }
                 }
                 windowStats = nextWindowStats;
@@ -584,10 +588,10 @@ public final class RestoreDeltas {
             progress(String.format("[%s] %s: %d entries listed in %.1fs, %d candidates",
                     folder, share, entries.size(), (System.nanoTime() - tList) / 1e9, shareCands));
         }
-        VersionStat stat = new VersionStat(v.id(), v.timestamp(), folder, agg.candidates,
-                agg.extracted, agg.skippedLive, agg.skippedSelfDup, agg.skippedExisting,
-                agg.renamedCollision, agg.skippedTooLong, agg.skippedUnsupported,
-                agg.skippedCorrupt, agg.bytes);
+        VersionStat stat = new VersionStat(v.id(), v.timestamp(), folder, agg.candidates.get(),
+                agg.extracted.get(), agg.skippedLive.get(), agg.skippedSelfDup.get(),
+                agg.skippedExisting.get(), agg.renamedCollision.get(), agg.skippedTooLong.get(),
+                agg.skippedUnsupported.get(), agg.skippedCorrupt.get(), agg.bytes.get());
         progress(formatVersionStat(stat, (System.nanoTime() - versionStart) / 1e9));
         // The body ran to completion synchronously - any IOException from processFile already
         // threw above - so this future is already complete; run() joins it for the result.
@@ -713,7 +717,7 @@ public final class RestoreDeltas {
             // blob yet (its payload is neither plain XZ, LZ4, nor raw - see RESUME.md), so count
             // and warn instead of aborting: one undecodable app-config file must not stop a
             // multi-million-file restore. The per-version and total summaries report the count.
-            agg.skippedUnsupported++;
+            agg.skippedUnsupported.incrementAndGet();
             System.err.printf("warning: %s/%s: whole-file dedup entry (off_virtual_file=%d,"
                             + " Pool/file_pool) - unsupported, skipping%n",
                     e.share(), e.path(), ovf);
@@ -732,7 +736,7 @@ public final class RestoreDeltas {
         // is ~310 chars).
         String tooLong = pathLimitProblem(target, maxPathLen);
         if (tooLong != null) {
-            agg.skippedTooLong++;
+            agg.skippedTooLong.incrementAndGet();
             System.err.printf("warning: %s/%s: target path %s - skipping (Windows path-length"
                     + " limit)%n", e.share(), e.path(), tooLong);
             return;
@@ -761,7 +765,7 @@ public final class RestoreDeltas {
         if (Files.isRegularFile(target)) {
             try {
                 if (Files.size(target) == e.size()) {
-                    agg.skippedExisting++;
+                    agg.skippedExisting.incrementAndGet();
                     if (opts.verbose()) {
                         System.out.println("skip (already extracted): " + archivePath);
                     }
@@ -778,7 +782,7 @@ public final class RestoreDeltas {
             if (sizeMatch && !opts.exactLive() && ls.mtimeSec() == e.mtimeSec()) {
                 // Same size AND same mtime: the live copy is this file (rsync quick-check
                 // semantics). Skip without reading a byte - the common case for untouched files.
-                agg.skippedLive++;
+                agg.skippedLive.incrementAndGet();
                 if (opts.verbose()) {
                     System.out.println("skip (live-identical, size+mtime): " + archivePath);
                 }
@@ -788,7 +792,7 @@ public final class RestoreDeltas {
                 // Same size but mtime differs (or --exact-live): settle it with a byte scan.
                 Path liveFile = livePathFor(opts.liveMaps(), archivePath);
                 if (liveFile != null && identicalToLive(hb, e, liveFile)) {
-                    agg.skippedLive++;
+                    agg.skippedLive.incrementAndGet();
                     if (opts.verbose()) {
                         System.out.println("skip (live-identical, byte-scan): " + archivePath);
                     }
@@ -798,8 +802,8 @@ public final class RestoreDeltas {
             // size differs (conclusive) or the scan found a mismatch: fall through and extract.
         }
         if (opts.dryRun()) {
-            agg.extracted++; // in dry-run, "extracted" counts what would be written
-            agg.bytes += e.size();
+            agg.extracted.incrementAndGet(); // in dry-run, "extracted" counts what would be written
+            agg.bytes.addAndGet(e.size());
             if (opts.verbose()) {
                 System.out.printf("would extract: %s (%s)%n", archivePath, humanBytes(e.size()));
             }
@@ -825,7 +829,7 @@ public final class RestoreDeltas {
             // original stack trace; SKIP logs the file and carries on.
             Files.deleteIfExists(staged);
             if (opts.onCorrupt() == CorruptPolicy.SKIP) {
-                agg.skippedCorrupt++;
+                agg.skippedCorrupt.incrementAndGet();
                 progress("CORRUPT (skipped): version " + versionId + " " + archivePath
                         + " [" + cd.getMessage() + "]");
                 return;
@@ -843,7 +847,7 @@ public final class RestoreDeltas {
         }
         if (opts.selfDedup() && !extractedHashes.add(HexFormat.of().formatHex(hash))) {
             Files.deleteIfExists(staged);
-            agg.skippedSelfDup++;
+            agg.skippedSelfDup.incrementAndGet();
             if (opts.verbose()) {
                 System.out.println("skip (content already extracted): " + archivePath);
             }
@@ -851,8 +855,8 @@ public final class RestoreDeltas {
         }
         Files.createDirectories(target.getParent());
         Files.move(staged, target, StandardCopyOption.REPLACE_EXISTING);
-        agg.extracted++;
-        agg.bytes += e.size();
+        agg.extracted.incrementAndGet();
+        agg.bytes.addAndGet(e.size());
         if (opts.verbose()) {
             System.out.printf("extracted: %s (%s)%n", archivePath, humanBytes(e.size()));
         }
@@ -1102,19 +1106,25 @@ public final class RestoreDeltas {
      */
     private static Path resolveTargetCollision(Path target, String archivePath,
                                                Map<String, String> owners, VersionAgg agg) {
-        String owner = owners.get(targetKey(target));
+        // Atomic claim: putIfAbsent tests-and-sets in one step, so two concurrent files can
+        // never both pass a get-check and then silently overwrite each other (the race this
+        // replaces under async). null = this path now owns the clean name; a different non-null
+        // owner means rename. The candidate loop claims with putIfAbsent too, so a suffix is
+        // never handed to two files.
+        String owner = owners.putIfAbsent(targetKey(target), archivePath);
         if (owner == null || owner.equals(archivePath)) {
             return target;
         }
-        agg.renamedCollision++;
+        agg.renamedCollision.incrementAndGet();
         String name = target.getFileName().toString();
         int dot = name.lastIndexOf('.');
         String base = dot > 0 ? name.substring(0, dot) : name;
         String ext = dot > 0 ? name.substring(dot) : "";
         String suffix = "~" + shortHash(archivePath);
         Path candidate = target.resolveSibling(base + suffix + ext);
-        for (int n = 2; owners.containsKey(targetKey(candidate)); n++) {
-            candidate = target.resolveSibling(base + suffix + "-" + n + ext);
+        int n = 2;
+        while (owners.putIfAbsent(targetKey(candidate), archivePath) != null) {
+            candidate = target.resolveSibling(base + suffix + "-" + (n++) + ext);
         }
         System.err.printf("warning: path collision (case-insensitive file system): %s and %s"
                         + " - restoring the latter as %s%n",
@@ -1330,18 +1340,20 @@ public final class RestoreDeltas {
         }
     }
 
-    /** Mutable per-version counters. */
+    /** Mutable per-version counters. Atomic: async file processing increments these
+     *  concurrently off the fork-join pool, where a plain int++ would lose updates. Reads
+     *  happen after allOf().join() (a happens-before edge), so .get() there sees final counts. */
     private static final class VersionAgg {
-        int candidates;
-        int extracted;
-        int skippedLive;
-        int skippedSelfDup;
-        int skippedExisting;
-        int renamedCollision;
-        int skippedTooLong;
-        int skippedUnsupported;
-        int skippedCorrupt;
-        long bytes;
+        final AtomicInteger candidates = new AtomicInteger();
+        final AtomicInteger extracted = new AtomicInteger();
+        final AtomicInteger skippedLive = new AtomicInteger();
+        final AtomicInteger skippedSelfDup = new AtomicInteger();
+        final AtomicInteger skippedExisting = new AtomicInteger();
+        final AtomicInteger renamedCollision = new AtomicInteger();
+        final AtomicInteger skippedTooLong = new AtomicInteger();
+        final AtomicInteger skippedUnsupported = new AtomicInteger();
+        final AtomicInteger skippedCorrupt = new AtomicInteger();
+        final AtomicLong bytes = new AtomicLong();
     }
 
     static String humanBytes(long n) {
