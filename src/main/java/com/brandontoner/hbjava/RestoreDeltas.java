@@ -8,6 +8,7 @@ import java.io.InputStream;
 import java.io.OutputStream;
 import java.io.PrintStream;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.DirectoryStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardCopyOption;
@@ -19,6 +20,7 @@ import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.HexFormat;
@@ -55,6 +57,16 @@ import java.util.concurrent.atomic.AtomicLong;
  * (the trade-off: content identical to an earlier run's output may be written again - a
  * duplicate copy, never a wrong or missing file).
  *
+ * <p>Resume: a completed version folder is recorded in {@code <out>/.hbjava-state/v<id>.done}
+ * (folder name + options fingerprint + counts). A later run skips any version whose marker
+ * matches the current fingerprint and whose folder is still on disk, so a restore interrupted
+ * at version 400 of 500 re-walks 101 versions, not 500; a skipped version's database is still
+ * read when the next version's change diff needs it as its baseline. {@code --force} ignores
+ * the markers and dry-run neither reads nor writes them. Markers are written after each
+ * version's last file commits; a missing, stale, or unreadable marker just re-walks that
+ * version (whose already-extracted files are still trusted on size), so the safe direction to
+ * fail in is always "re-walk".
+ *
  * <p>Output layout: {@code <out>/<timestamp>/<share>/<path>}, where {@code <timestamp>} is the
  * version time as {@code yyyy-MM-dd_HH-mm-ss} in the local zone ({@code version-<id>} when the
  * archive records no timestamp). Files deleted in a version are not represented in the output -
@@ -86,6 +98,9 @@ import java.util.concurrent.atomic.AtomicLong;
  *   --stat-threads N       live-stat prefetch pool size (default: auto, capped at 32);
  *                          stats are pure network I/O wait, so oversubscribing is usually
  *                          safe when the live tree is a remote drive
+ *   --force                ignore .hbjava-state resume markers; re-walk every version
+ *                          (markers are still rewritten; already-extracted files are still
+ *                          trusted on size, so delete the output for a true re-extraction)
  * </pre>
  */
 public final class RestoreDeltas {
@@ -139,7 +154,8 @@ public final class RestoreDeltas {
             boolean exactLive,
             CorruptPolicy onCorrupt,
             Path logFile,
-            int statThreads) {
+            int statThreads,
+            boolean force) {
 
         public Options {
             liveMaps = liveMaps == null ? List.of() : List.copyOf(liveMaps);
@@ -151,7 +167,7 @@ public final class RestoreDeltas {
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
                        boolean exactLive, CorruptPolicy onCorrupt) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    exactLive, onCorrupt, null, 0);
+                    exactLive, onCorrupt, null, 0, false);
         }
 
         /** Options without an explicit corrupt policy (defaults to {@link CorruptPolicy#FAIL}). */
@@ -159,14 +175,14 @@ public final class RestoreDeltas {
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose,
                        boolean exactLive) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    exactLive, CorruptPolicy.FAIL, null, 0);
+                    exactLive, CorruptPolicy.FAIL, null, 0, false);
         }
 
         /** Options without an exact-live flag (trusts size+mtime for the live check). */
         public Options(Path out, List<LiveMap> liveMaps, Integer fromVersion, Integer toVersion,
                        boolean dryRun, boolean allowIncomplete, boolean selfDedup, boolean verbose) {
             this(out, liveMaps, fromVersion, toVersion, dryRun, allowIncomplete, selfDedup, verbose,
-                    false, CorruptPolicy.FAIL, null, 0);
+                    false, CorruptPolicy.FAIL, null, 0, false);
         }
     }
 
@@ -187,12 +203,17 @@ public final class RestoreDeltas {
             long bytes) {
     }
 
-    /** The whole run: one stat per processed version, in processing order, plus the number of
-     *  chunks recovered despite a bad bucket-index CRC32 (MD5-verified; see {@link HyperBackup}).
-     *  A non-zero count means the archive has damaged index records, not that extraction failed. */
-    public record Result(List<VersionStat> versions, long recoveredChunks) {
+    /** The whole run: one stat per processed version, in processing order, the number of chunks
+     *  recovered despite a bad bucket-index CRC32 (MD5-verified; see {@link HyperBackup}) - a
+     *  non-zero count means the archive has damaged index records, not that extraction failed -
+     *  and the number of versions skipped because a resume marker said they were already done. */
+    public record Result(List<VersionStat> versions, long recoveredChunks, int resumedVersions) {
         public Result(List<VersionStat> versions) {
-            this(versions, 0);
+            this(versions, 0, 0);
+        }
+
+        public Result(List<VersionStat> versions, long recoveredChunks) {
+            this(versions, recoveredChunks, 0);
         }
 
         public int totalExtracted() {
@@ -268,10 +289,10 @@ public final class RestoreDeltas {
             Result r = run(archive, opts);
             // Per-version summaries are printed as each version finishes (see processVersion),
             // so only the run total is repeated here.
-            System.out.printf("total: %d version(s), %d extracted, %d live-skipped, %d selfdup-skipped, "
+            System.out.printf("total: %d version(s), %d resumed, %d extracted, %d live-skipped, %d selfdup-skipped, "
                             + "%d already-existed, %d collision-renamed, %d too-long-skipped, "
                             + "%d corrupt-skipped, %d unsupported-skipped, %s%n",
-                    r.versions().size(), r.totalExtracted(), r.totalSkippedLive(),
+                    r.versions().size(), r.resumedVersions(), r.totalExtracted(), r.totalSkippedLive(),
                     r.totalSkippedSelfDup(), r.totalSkippedExisting(), r.totalRenamedCollisions(),
                     r.totalSkippedTooLong(),
                     r.totalSkippedCorrupt(),
@@ -349,6 +370,21 @@ public final class RestoreDeltas {
         int maxPathLen = probePathLimit(opts.out().resolve(".staging"));
         progress(String.format("path limits: %d chars total, 255 per name component%s",
                 maxPathLen, maxPathLen > 260 ? " (long paths supported)" : ""));
+        // Resume: markers from previous runs say which version folders are complete under which
+        // options. A marker only authorizes a skip when its fingerprint matches AND the folder it
+        // names is still on disk. --force ignores markers; dry-run neither reads nor writes them
+        // (its output must stay a pure function of the archive and the options, not of mutable
+        // state on disk).
+        String resumeFingerprint = resumeFingerprint(archive, opts);
+        Map<Long, ResumeMarker> resumeMarkers = loadResumeMarkers(opts.out());
+        boolean resumeActive = !opts.force() && !opts.dryRun();
+        if (opts.force() && !resumeMarkers.isEmpty()) {
+            progress(String.format("resume: --force - ignoring %d completed version marker(s)",
+                    resumeMarkers.size()));
+        } else if (resumeActive && !resumeMarkers.isEmpty()) {
+            progress(String.format("resume: %d completed version marker(s) in %s - done versions will be skipped",
+                    resumeMarkers.size(), opts.out().resolve(STATE_DIR)));
+        }
         List<VersionStat> stats = new ArrayList<>();
         Set<String> extractedHashes = new HashSet<>();
         // Target path (lowercased) -> owning archive path, for the collision backstop: two
@@ -357,6 +393,7 @@ public final class RestoreDeltas {
         // ~1.5M entries on a full archive - cheap next to the dedup hash set.
         Map<String, String> targetOwners = new ConcurrentHashMap<>();
         long recovered = 0;
+        int resumedVersions = 0;
         // One pool for the latency-bound live-stat prefetch, created right before the work it
         // serves so the finally below always reaps it. Right now that is the only kind of
         // parallel work; if extraction is ever parallelized too (a different device: E: vs the
@@ -389,17 +426,17 @@ public final class RestoreDeltas {
             Set<String> usedFolders = new HashSet<>();
             Map<String, Map<String, ArchiveEntry>> prevByShare = new HashMap<>();
             List<String> shares = hb.shares();
+            // Plan pass: apply the same range/status filters and folder naming the execute pass
+            // uses, and decide resume skips up front. Skipped versions still claim their folder
+            // (uniqueFolder), so later versions get the SAME names they got in the run that wrote
+            // the markers - folder naming must not depend on what ends up being skipped.
+            List<VersionPlan> plans = new ArrayList<>();
             for (BackupVersion v : vs) {
                 if (opts.fromVersion() != null && v.id() < opts.fromVersion()) {
                     if (v.id() != seedId) {
                         continue;
                     }
-                    // seed pass: build the maps, extract nothing
-                    for (String share : shares) {
-                        if (hb.shareVersions(share).contains(v.id())) {
-                            prevByShare.put(share, fileMap(hb.entries(share, v.id())));
-                        }
-                    }
+                    plans.add(new VersionPlan(v, null, true, false, false));
                     continue;
                 }
                 if (opts.toVersion() != null && v.id() > opts.toVersion()) {
@@ -411,8 +448,55 @@ public final class RestoreDeltas {
                     continue;
                 }
                 String folder = uniqueFolder(v, usedFolders);
-                stats.add(processVersion(hb, v, folder, opts, extractedHashes, prevByShare, shares,
-                        live, targetOwners, maxPathLen, liveStatPool).join());
+                boolean resumable = resumeActive
+                        && isResumable(resumeMarkers.get((long) v.id()), folder, resumeFingerprint, opts.out());
+                plans.add(new VersionPlan(v, folder, false, resumable, false));
+            }
+            // Which skipped versions need their database read as a diff baseline? A skipped
+            // version's map is consumed by the next PROCESSED version (changedEntries diffs
+            // against it), so read it iff some later plan processes. Deliberately conservative -
+            // it may over-read when a seed or another skip intervenes: a wasted DB read is
+            // harmless, a missing baseline would diff the next version against a stale map.
+            boolean processAhead = false;
+            for (int i = plans.size() - 1; i >= 0; i--) {
+                VersionPlan p = plans.get(i);
+                if (p.resumable()) {
+                    plans.set(i, new VersionPlan(p.v(), p.folder(), p.seed(), true, processAhead));
+                } else if (!p.seed()) {
+                    processAhead = true;
+                }
+            }
+            boolean anyProcess = plans.stream().anyMatch(p -> !p.seed() && !p.resumable());
+            for (VersionPlan p : plans) {
+                if (p.seed()) {
+                    if (!anyProcess) {
+                        continue; // nothing will consume the baseline: skip the seed's DB read too
+                    }
+                    // seed pass: build the maps, extract nothing
+                    for (String share : shares) {
+                        if (hb.shareVersions(share).contains(p.v().id())) {
+                            prevByShare.put(share, fileMap(hb.entries(share, p.v().id())));
+                        }
+                    }
+                    continue;
+                }
+                if (p.resumable()) {
+                    resumedVersions++;
+                    progress(String.format("resume: version %d (%s) already restored - skipping",
+                            p.v().id(), p.folder()));
+                    if (p.needsBaseline()) {
+                        for (String share : shares) {
+                            if (hb.shareVersions(share).contains(p.v().id())) {
+                                prevByShare.put(share, fileMap(hb.entries(share, p.v().id())));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                VersionStat stat = processVersion(hb, p.v(), p.folder(), opts, extractedHashes,
+                        prevByShare, shares, live, targetOwners, maxPathLen, liveStatPool).join();
+                stats.add(stat);
+                writeResumeMarker(opts, resumeFingerprint, p.v(), p.folder(), stat);
             }
             recovered = hb.recoveredChunks();
         } finally {
@@ -428,7 +512,7 @@ public final class RestoreDeltas {
             progress(String.format("live checks: %d distinct live path(s) stat'd, rest cache hits",
                     live.statCount()));
         }
-        return new Result(stats, recovered);
+        return new Result(stats, recovered, resumedVersions);
     }
 
     /** Bound the live-stat prefetch to this many paths in flight - a single share can be 1.5M
@@ -1116,6 +1200,136 @@ public final class RestoreDeltas {
         return fallback;
     }
 
+    // ------------------------------------------------------------------ resume markers
+
+    /** Dir under {@code --out} holding one marker per completed version. Dot-prefixed so it
+     *  never lands inside a restored share's tree, and easy to spot (and clear) by hand. */
+    private static final String STATE_DIR = ".hbjava-state";
+
+    /** What one completed version wrote, under which options, and when. */
+    private record ResumeMarker(String folder, String fingerprint, int extracted, long bytes,
+                                String completed) {
+    }
+
+    /** One version's execute-pass decision: seed the baseline, process it, or skip it as resumed. */
+    private record VersionPlan(BackupVersion v, String folder, boolean seed,
+                               boolean resumable, boolean needsBaseline) {
+    }
+
+    /**
+     * Fingerprint of everything that changes what a version's folder contains: the archive and
+     * the live-dedup settings. A marker written under different settings does not authorize a
+     * skip - the folder may be missing files a different {@code --live}/{@code --exact-live}/
+     * {@code --no-self-dedup} run would have written, or contain copies this one would have
+     * deduped. Range flags ({@code --from}/{@code --to}) are deliberately NOT part of it: they
+     * choose which versions to walk, not what a walked version contains.
+     */
+    private static String resumeFingerprint(Path archive, Options opts) {
+        StringBuilder sb = new StringBuilder();
+        sb.append("archive=").append(archive.toAbsolutePath().normalize()).append('\n');
+        List<LiveMap> maps = new ArrayList<>(opts.liveMaps());
+        maps.sort(Comparator.comparing(LiveMap::prefix));
+        for (LiveMap m : maps) {
+            sb.append("live=").append(m.prefix()).append('=')
+                    .append(m.liveDir().toAbsolutePath().normalize()).append('\n');
+        }
+        sb.append("exactLive=").append(opts.exactLive()).append('\n');
+        sb.append("selfDedup=").append(opts.selfDedup()).append('\n');
+        return sha256Hex(sb.toString());
+    }
+
+    private static String sha256Hex(String s) {
+        try {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            return HexFormat.of().formatHex(md.digest(s.getBytes(StandardCharsets.UTF_8)));
+        } catch (NoSuchAlgorithmException e) {
+            throw new IllegalStateException("SHA-256 unavailable", e);
+        }
+    }
+
+    /**
+     * Load every {@code v<id>.done} marker. Malformed or unreadable markers are dropped with a
+     * warning (their versions simply re-walk) - marker trouble must never kill a run.
+     */
+    private static Map<Long, ResumeMarker> loadResumeMarkers(Path out) {
+        Map<Long, ResumeMarker> markers = new HashMap<>();
+        Path stateDir = out.resolve(STATE_DIR);
+        if (!Files.isDirectory(stateDir)) {
+            return markers;
+        }
+        try (DirectoryStream<Path> ds = Files.newDirectoryStream(stateDir, "v*.done")) {
+            for (Path f : ds) {
+                String name = f.getFileName().toString();
+                try {
+                    long id = Long.parseLong(name.substring(1, name.length() - ".done".length()));
+                    Map<String, String> kv = new HashMap<>();
+                    for (String line : Files.readAllLines(f)) {
+                        int eq = line.indexOf('=');
+                        if (eq > 0) {
+                            kv.put(line.substring(0, eq), line.substring(eq + 1));
+                        }
+                    }
+                    String folder = kv.get("folder");
+                    String fingerprint = kv.get("fingerprint");
+                    if (folder == null || fingerprint == null) {
+                        throw new IOException("marker is missing folder/fingerprint");
+                    }
+                    markers.put(id, new ResumeMarker(folder, fingerprint,
+                            Integer.parseInt(kv.getOrDefault("extracted", "0")),
+                            Long.parseLong(kv.getOrDefault("bytes", "0")),
+                            kv.getOrDefault("completed", "?")));
+                } catch (IOException | RuntimeException bad) {
+                    System.err.printf("warning: ignoring malformed resume marker %s (%s)%n",
+                            name, bad.getMessage());
+                }
+            }
+        } catch (IOException e) {
+            System.err.printf("warning: could not read resume markers from %s (%s)"
+                    + " - all versions will be re-walked%n", stateDir, e.getMessage());
+            return Map.of();
+        }
+        return markers;
+    }
+
+    /** A marker authorizes a skip only when it matches the current options fingerprint AND the
+     *  folder it names is still on disk (a deleted folder means the output is gone: re-walk). */
+    private static boolean isResumable(ResumeMarker m, String folder, String fingerprint, Path out) {
+        return m != null
+                && m.fingerprint().equals(fingerprint)
+                && m.folder().equals(folder)
+                && Files.isDirectory(out.resolve(folder));
+    }
+
+    /**
+     * Record a completed version AFTER its last file commits, via temp file + move (a fully
+     * written marker either appears or does not - no partial state). Dry-run never writes
+     * markers. A failure here is a warning, not an error: the version's output is complete and
+     * the next run simply re-walks it (per-file size-trust makes that cheap), so the safe
+     * direction to fail in is always "re-walk".
+     */
+    private static void writeResumeMarker(Options opts, String fingerprint, BackupVersion v,
+                                          String folder, VersionStat stat) {
+        if (opts.dryRun()) {
+            return;
+        }
+        try {
+            Path stateDir = opts.out().resolve(STATE_DIR);
+            Files.createDirectories(stateDir);
+            Path marker = stateDir.resolve("v" + v.id() + ".done");
+            Path tmp = stateDir.resolve("v" + v.id() + ".done." + UUID.randomUUID() + ".tmp");
+            Files.writeString(tmp, "version=" + v.id() + "\n"
+                    + "folder=" + folder + "\n"
+                    + "fingerprint=" + fingerprint + "\n"
+                    + "extracted=" + stat.extracted() + "\n"
+                    + "bytes=" + stat.bytes() + "\n"
+                    + "completed=" + Instant.now() + "\n");
+            Files.move(tmp, marker, StandardCopyOption.REPLACE_EXISTING);
+        } catch (IOException e) {
+            System.err.printf("warning: could not write resume marker for version %d (%s)"
+                    + " - the next run will re-walk it%n", v.id(), e.getMessage());
+        }
+    }
+
     /** Mutable per-version counters. */
     private static final class VersionAgg {
         int candidates;
@@ -1278,6 +1492,7 @@ public final class RestoreDeltas {
         boolean exactLive = false;
         CorruptPolicy onCorrupt = CorruptPolicy.FAIL;
         int statThreads = 0;
+        boolean force = false;
         Path archive = null;
         for (int i = 0; i < args.length; i++) {
             String a = args[i];
@@ -1287,6 +1502,7 @@ public final class RestoreDeltas {
                 case "--no-self-dedup" -> selfDedup = false;
                 case "--verbose" -> verbose = true;
                 case "--exact-live" -> exactLive = true;
+                case "--force" -> force = true;
                 case "--on-corrupt" -> {
                     if (++i >= args.length) {
                         throw new IllegalArgumentException("--on-corrupt needs fail or skip");
@@ -1357,6 +1573,6 @@ public final class RestoreDeltas {
             throw new IllegalArgumentException("--from " + from + " is after --to " + to);
         }
         return new Parsed(new Options(out, maps, from, to, dryRun, allowIncomplete, selfDedup,
-                verbose, exactLive, onCorrupt, out.resolve("hbjava.log"), statThreads), archive);
+                verbose, exactLive, onCorrupt, out.resolve("hbjava.log"), statThreads, force), archive);
     }
 }

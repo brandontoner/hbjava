@@ -40,15 +40,23 @@ final class SynthArchive {
     private static final int FILE_MODE = 0100644;
     private static final LZ4Compressor LZ4 = LZ4Factory.fastestInstance().fastCompressor();
 
-    /** One backup version: share-relative path -> chunk payloads. */
-    record V(Map<String, List<byte[]>> files, long timestamp, String status, List<String> shares) {
+    /** One backup version: share-relative path -> chunk payloads, plus optional per-file
+     *  mtime_sec overrides. The default mtime is the version's timestamp, which makes every
+     *  file a changed-entry candidate in every version; pin an mtime here to make a file look
+     *  UNCHANGED across versions the way real archives do (stable mtime for untouched files). */
+    record V(Map<String, List<byte[]>> files, long timestamp, String status, List<String> shares,
+             Map<String, Long> mtimeOverrides) {
 
         V(Map<String, List<byte[]>> files) {
-            this(files, 1700000000L + files.size(), "Complete", List.of("db_staging"));
+            this(files, 1700000000L + files.size(), "Complete", List.of("db_staging"), Map.of());
         }
 
         V(Map<String, List<byte[]>> files, List<String> shares) {
-            this(files, 1700000000L + files.size(), "Complete", shares);
+            this(files, 1700000000L + files.size(), "Complete", shares, Map.of());
+        }
+
+        V(Map<String, List<byte[]>> files, long timestamp, String status, List<String> shares) {
+            this(files, timestamp, status, shares, Map.of());
         }
     }
 
@@ -202,7 +210,8 @@ final class SynthArchive {
                     ? String.join("/", Arrays.copyOfRange(comps, 0, comps.length - 1)) : null;
             byte[] parent = parentPath == null ? null : dirs.get(parentPath);
             byte[] nid = sha1(share + "/" + rel);
-            rows.add(new Object[]{nid, parent, comps[comps.length - 1], size, FILE_MODE, ver.timestamp(), ovf});
+            long mtime = ver.mtimeOverrides().getOrDefault(rel, ver.timestamp());
+            rows.add(new Object[]{nid, parent, comps[comps.length - 1], size, FILE_MODE, mtime, ovf});
         }
 
         Path dbPath = shareDir.resolve(vid + ".db");

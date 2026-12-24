@@ -209,7 +209,7 @@ class RestoreDeltasTest {
         RestoreDeltas.Result rk = RestoreDeltas.run(archive, new RestoreDeltas.Options(
                 tmp.resolve("out-knob"), List.of(new RestoreDeltas.LiveMap("db_staging", live)),
                 null, null, false, false, true, false, false,
-                RestoreDeltas.CorruptPolicy.FAIL, null, 64));
+                RestoreDeltas.CorruptPolicy.FAIL, null, 64, false));
 
         assertEquals(rd.totalExtracted(), rk.totalExtracted());
         assertEquals(rd.versions().size(), rk.versions().size());
@@ -287,10 +287,10 @@ class RestoreDeltasTest {
     }
 
     @Test
-    void restartSkipsFilesAlreadyInOutput(@TempDir Path tmp) throws Exception {
-        // A restarted run must be idempotent AND say why it writes nothing: files a previous run
-        // already committed (same path, same size) are counted as "already extracted" instead of
-        // being silently decoded and re-written.
+    void restartResumesCompletedVersions(@TempDir Path tmp) throws Exception {
+        // A restarted run into the SAME output dir must skip the versions the first run already
+        // completed (markers in .hbjava-state), leave the output untouched, and SAY why it wrote
+        // nothing - a restore interrupted at version 400 of 500 should not re-walk 399.
         Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
                 v(T1, "Complete", Map.of("x.txt", List.of(b("ONE")))),
                 v(T2, "Complete", Map.of("x.txt", List.of(b("TWO"))))));
@@ -302,9 +302,13 @@ class RestoreDeltasTest {
         assertEquals("ONE", Files.readString(out.resolve(folder(T1)).resolve("db_staging/x.txt")));
         assertEquals("TWO", Files.readString(out.resolve(folder(T2)).resolve("db_staging/x.txt")));
         assertEquals(2, r1.totalExtracted());
-        assertEquals(0, r1.totalSkippedExisting());
+        assertEquals(0, r1.resumedVersions());
+        try (var files = Files.list(out.resolve(".hbjava-state"))) {
+            assertEquals(2, files.count(), "one marker per completed version");
+        }
 
-        // restart into the SAME output dir: both files are already there, and the run must SAY so
+        // restart into the SAME output dir: both versions are marked complete, so the run must
+        // skip them - and SAY so
         java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
         java.io.PrintStream original = System.out;
         RestoreDeltas.Result r2;
@@ -315,27 +319,25 @@ class RestoreDeltasTest {
             System.setOut(original);
         }
         String logged = buf.toString();
+        assertEquals(2, r2.resumedVersions(), "both completed versions should resume");
+        assertTrue(r2.versions().isEmpty(), "no version should be re-walked");
         assertEquals(0, r2.totalExtracted(), "nothing should be re-extracted on restart");
-        assertEquals(2, r2.totalSkippedExisting(),
-                "both files should be recognised as already extracted");
         assertEquals("ONE", Files.readString(out.resolve(folder(T1)).resolve("db_staging/x.txt")));
         assertEquals("TWO", Files.readString(out.resolve(folder(T2)).resolve("db_staging/x.txt")));
         // ... and the log explains it, so a restarted run is never silent about doing nothing
-        assertTrue(logged.contains("restore:"), "startup line should be logged");
-        assertTrue(logged.contains("already-exist"),
-                "per-version summary should report already-exist skips");
-        assertTrue(logged.contains("0 extracted"),
-                "per-version summary should show nothing was extracted");
+        assertTrue(logged.contains("resume:"), "resume skips should be logged");
+        assertTrue(logged.contains("already restored"), "resume log should say why");
     }
 
     @Test
-    void restartTrustsExistingOutputWithoutRescanning(@TempDir Path tmp) throws Exception {
-        // Re-runs must NOT re-read already-extracted files to rebuild the self-dedup hash set
+    void rewalkedVersionDoesNotRescanOutputHashes(@TempDir Path tmp) throws Exception {
+        // Re-walks must NOT re-read already-extracted files to rebuild the self-dedup hash set
         // (that rescan read the whole output tree and dominated re-run time). Existing files are
         // trusted on size alone; the accepted cost is that content identical to something an
-        // earlier run already extracted is written again under the new version's folder - a
-        // duplicate copy, never a wrong or missing file. keep.txt is byte-identical in both
-        // versions; chg.txt changes.
+        // earlier run already extracted is written again under the version's folder - a duplicate
+        // copy, never a wrong or missing file. keep.txt is byte-identical in both versions;
+        // chg.txt changes. Losing v2's marker (a crash right before it landed) re-walks v2 only;
+        // v1 stays resumed but is still read as v2's diff baseline.
         Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
                 v(T1, "Complete", Map.of(
                         "keep.txt", List.of(b("SAME")),
@@ -353,15 +355,18 @@ class RestoreDeltasTest {
         assertFalse(Files.exists(out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
                 "keep.txt must not be in v2's folder after the first run");
 
-        // Restart: everything already on disk is skipped by stat alone (no re-hash, no re-decode),
-        // and v2's deduped keep.txt is re-extracted as a duplicate copy instead of being deduped
-        // against a rescanned hash set.
+        // Crash right before v2's marker landed: the next run re-walks v2 (v1 stays resumed)
+        // without rescanning the output tree.
+        Files.delete(out.resolve(".hbjava-state/v2.done"));
         RestoreDeltas.Result r2 = RestoreDeltas.run(archive, opts);
+        assertEquals(1, r2.resumedVersions(), "v1 stays resumed");
+        assertEquals(1, r2.versions().size());
+        assertEquals(2, r2.versions().get(0).versionId());
         assertEquals(1, r2.totalExtracted(),
                 "only the previously-deduped keep.txt is re-extracted; existing files are trusted");
-        assertEquals(1, r2.versions().get(1).skippedExisting(),
+        assertEquals(1, r2.versions().get(0).skippedExisting(),
                 "v2 chg.txt should be recognised as already extracted");
-        assertEquals(0, r2.versions().get(1).skippedSelfDup(),
+        assertEquals(0, r2.versions().get(0).skippedSelfDup(),
                 "no rescan means no cross-run dedup - keep.txt is written again");
         assertEquals("SAME", Files.readString(
                         out.resolve(folder(T2)).resolve("db_staging/keep.txt")),
@@ -369,6 +374,117 @@ class RestoreDeltasTest {
         assertEquals("SAME", Files.readString(
                         out.resolve(folder(T1)).resolve("db_staging/keep.txt")),
                 "the earlier run's copy must be untouched");
+    }
+
+    @Test
+    void reprocessesWhenOptionsFingerprintChanges(@TempDir Path tmp) throws Exception {
+        // A marker only authorizes a skip under the SAME options that wrote it: a different
+        // --live mapping changes what a version's folder should contain, so every version
+        // re-walks - and the new fingerprint round-trips for the run after that.
+        // (self-dedup off here so every file lands in its own version's folder and the
+        // re-walk assertions stay about skips, not dedup duplicates.)
+        Path archive = threeVersionArchive(tmp);
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options plain = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, false, false);
+        RestoreDeltas.run(archive, plain);
+
+        Path live = tmp.resolve("live");
+        Files.createDirectories(live);
+        RestoreDeltas.Options withLive = new RestoreDeltas.Options(
+                out, List.of(new RestoreDeltas.LiveMap("db_staging", live)),
+                null, null, false, false, false, false);
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, withLive);
+        assertEquals(0, r2.resumedVersions(),
+                "markers written under different --live settings must not authorize a skip");
+        assertEquals(3, r2.versions().size());
+        assertEquals(0, r2.totalExtracted(), "run 1's files are on disk -> trusted by size");
+
+        RestoreDeltas.Result r3 = RestoreDeltas.run(archive, withLive);
+        assertEquals(3, r3.resumedVersions(), "the new fingerprint round-trips");
+    }
+
+    @Test
+    void skippedPredecessorSeedsTheDiffBaseline(@TempDir Path tmp) throws Exception {
+        // a.txt: 5 bytes in v1, 7 bytes in v2, and v3 pins it to v2's EXACT size+mtime (the
+        // mtime override makes that expressible; SynthArchive's default stamps every file with
+        // its version's timestamp, which would make it a candidate against ANY baseline).
+        // Correct baseline for v3 is v2 -> a.txt unchanged -> v3 extracts nothing. A stale
+        // baseline (v1's map: 5 bytes) would call a.txt changed and extract it. So this test
+        // only passes if the RESUMED (skipped) v2 still had its database read as v3's baseline.
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                v(T1, "Complete", Map.of("a.txt", List.of(b("AAAAA")))),
+                v(T2, "Complete", Map.of("a.txt", List.of(b("AAAAAAA")))),
+                new SynthArchive.V(Map.of("a.txt", List.of(b("AAAAAAA"))), T3, "Complete",
+                        List.of("db_staging"), Map.of("a.txt", T2))));
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options opts = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false);
+
+        RestoreDeltas.Result r1 = RestoreDeltas.run(archive, opts);
+        assertEquals(3, r1.versions().size());
+        assertEquals(0, r1.versions().get(2).extracted(),
+                "v3's a.txt matches v2 exactly -> no candidates, nothing committed");
+        String v3Folder = r1.versions().get(2).folder();
+        assertFalse(Files.exists(out.resolve(v3Folder)),
+                "a version with zero candidates creates no folder");
+
+        // Crash right before v3's marker landed: the re-run must re-walk v3 against the REAL
+        // predecessor (v2 - resumed, but read as the baseline), not against v1's stale map.
+        Files.delete(out.resolve(".hbjava-state/v3.done"));
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, opts);
+        assertEquals(2, r2.resumedVersions(), "v1 and v2 stay resumed");
+        assertEquals(1, r2.versions().size());
+        assertEquals(3, r2.versions().get(0).versionId());
+        assertEquals(0, r2.versions().get(0).candidates(),
+                "v3's baseline must be v2 (identical) - a stale v1 baseline would flag a.txt");
+        assertEquals(0, r2.totalExtracted());
+        assertFalse(Files.exists(out.resolve(v3Folder)), "still nothing to commit for v3");
+    }
+
+    @Test
+    void forceIgnoresResumeMarkers(@TempDir Path tmp) throws Exception {
+        // --force re-walks everything regardless of markers (markers are still rewritten).
+        // self-dedup off so the re-walk assertions stay about skips, not dedup duplicates.
+        Path archive = threeVersionArchive(tmp);
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options plain = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, false, false);
+        RestoreDeltas.run(archive, plain);
+
+        RestoreDeltas.Options force = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, false, false, false,
+                RestoreDeltas.CorruptPolicy.FAIL, null, 0, true);
+        RestoreDeltas.Result r = RestoreDeltas.run(archive, force);
+        assertEquals(0, r.resumedVersions(), "--force must ignore every marker");
+        assertEquals(3, r.versions().size(), "every version re-walks");
+        assertEquals(0, r.totalExtracted(), "run 1's files are on disk -> still trusted by size");
+
+        // The forced run rewrote the markers under the same fingerprint; a later normal run
+        // resumes from them again.
+        RestoreDeltas.Result r2 = RestoreDeltas.run(archive, plain);
+        assertEquals(3, r2.resumedVersions());
+    }
+
+    @Test
+    void dryRunIgnoresResumeMarkers(@TempDir Path tmp) throws Exception {
+        // Dry-run's output must stay a pure function of the archive and the options: it neither
+        // reads nor writes markers, so a preview never depends on mutable state on disk.
+        Path archive = threeVersionArchive(tmp);
+        Path out = tmp.resolve("out");
+        RestoreDeltas.Options opts = new RestoreDeltas.Options(
+                out, List.of(), null, null, false, false, true, false);
+        RestoreDeltas.run(archive, opts); // real run: markers land
+
+        RestoreDeltas.Options dry = new RestoreDeltas.Options(
+                out, List.of(), null, null, true, false, true, false);
+        RestoreDeltas.Result rd = RestoreDeltas.run(archive, dry);
+        assertEquals(0, rd.resumedVersions(), "dry-run must not resume off markers");
+        assertEquals(3, rd.versions().size(), "dry-run walks every version");
+        // and it wrote no new markers: the state dir is exactly the real run's
+        try (var files = Files.list(out.resolve(".hbjava-state"))) {
+            assertEquals(3, files.count());
+        }
     }
 
     @Test
@@ -533,7 +649,9 @@ class RestoreDeltasTest {
         assertEquals(0, r.totalRenamedCollisions());
 
         // Determinism: a re-run must map the same archive path to the same output path, so the
-        // already-exists skip (size-only) recognises them instead of re-extracting.
+        // already-exists skip (size-only) recognises them instead of re-extracting. (Drop the
+        // resume marker first so the re-run actually re-walks instead of skipping the version.)
+        Files.delete(out.resolve(".hbjava-state/v1.done"));
         RestoreDeltas.Result r2 = RestoreDeltas.run(archive, new RestoreDeltas.Options(
                 out, List.of(), null, null, false, false, true, false));
         assertEquals(0, r2.totalExtracted(), "re-run must find the sanitized names already there");
