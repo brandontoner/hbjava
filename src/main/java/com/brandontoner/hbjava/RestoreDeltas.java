@@ -1,5 +1,6 @@
 package com.brandontoner.hbjava;
 
+import java.io.ByteArrayOutputStream;
 import java.io.BufferedOutputStream;
 import java.io.FilterOutputStream;
 import java.io.FileOutputStream;
@@ -16,6 +17,7 @@ import java.nio.file.attribute.BasicFileAttributes;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
 import java.time.Instant;
+import java.time.LocalTime;
 import java.time.ZoneId;
 import java.time.format.DateTimeFormatter;
 import java.util.ArrayList;
@@ -278,13 +280,16 @@ public final class RestoreDeltas {
             // Tee stdout/stderr into <out>/hbjava.log (append): the console keeps its normal
             // streams, the log file gets everything in write order - progress, warnings, error
             // messages and stack traces - so a failed or restarted run is diagnosable after the
-            // fact, not just while someone is watching the terminal.
+            // fact, not just while someone is watching the terminal. Each line carries a
+            // [HH:mm:ss.SSS] stamp, so a stalled run shows up as a gap between lines.
             if (opts.logFile() != null) {
                 Files.createDirectories(opts.out());
                 logStream = new BufferedOutputStream(
                         new FileOutputStream(opts.logFile().toFile(), true), 1 << 16);
-                System.setOut(new PrintStream(new TeeOutputStream(savedOut, logStream), true));
-                System.setErr(new PrintStream(new TeeOutputStream(savedErr, logStream), true));
+                System.setOut(new PrintStream(
+                        new TimestampedOutputStream(new TeeOutputStream(savedOut, logStream)), true));
+                System.setErr(new PrintStream(
+                        new TimestampedOutputStream(new TeeOutputStream(savedErr, logStream)), true));
                 System.out.printf("=== hbjava run %s | logging to %s | args: %s ===%n",
                         Instant.now(), opts.logFile(), String.join(" ", args));
             }
@@ -1500,6 +1505,75 @@ public final class RestoreDeltas {
         public void close() throws IOException {
             first.close();
             second.close();
+        }
+    }
+
+    /**
+     * Prepends a {@code [HH:mm:ss.SSS]} wall-clock stamp to each line written through it, so
+     * a long - or stalled - run's log shows when each event happened and how big the gaps
+     * between consecutive lines are. Buffers the current line and emits {@code stamp + line}
+     * as soon as the newline arrives - so a line written in chunks (printf, or a flush
+     * landing mid-line) still gets exactly one stamp; a trailing partial line is emitted
+     * (stamped, with no newline added) on close. The line's own bytes pass through untouched -
+     * only the ASCII stamp is prepended - so multi-byte UTF-8 content is preserved. Sits
+     * between the logging PrintStream and its sink (the console tee and/or the run log), so
+     * every existing print site is stamped without per-call changes. Writes arrive through a
+     * synchronized PrintStream (which serializes them); the methods are synchronized here as
+     * well for direct-use safety.
+     */
+    static final class TimestampedOutputStream extends FilterOutputStream {
+        private static final DateTimeFormatter STAMP = DateTimeFormatter.ofPattern("HH:mm:ss.SSS");
+        private final ByteArrayOutputStream buf = new ByteArrayOutputStream();
+
+        TimestampedOutputStream(OutputStream out) {
+            super(out);
+        }
+
+        @Override
+        public synchronized void write(int b) throws IOException {
+            if (b == '\n') {
+                emitLine();
+            } else {
+                buf.write(b);
+            }
+        }
+
+        @Override
+        public synchronized void write(byte[] b, int off, int len) throws IOException {
+            for (int i = 0; i < len; i++) {
+                write(b[off + i]);
+            }
+        }
+
+        @Override
+        public synchronized void flush() throws IOException {
+            out.flush();
+        }
+
+        @Override
+        public synchronized void close() throws IOException {
+            if (buf.size() > 0) {
+                writePrefix();
+                buf.writeTo(out);
+                buf.reset();
+            }
+            out.flush();
+            out.close();
+        }
+
+        /** Writes the buffered line prefixed with its stamp, then the terminating newline. */
+        private void emitLine() throws IOException {
+            if (buf.size() > 0) {
+                writePrefix();
+                buf.writeTo(out);
+            }
+            out.write('\n');
+            buf.reset();
+        }
+
+        private void writePrefix() throws IOException {
+            out.write(("[" + STAMP.format(LocalTime.now()) + "] ")
+                    .getBytes(StandardCharsets.UTF_8));
         }
     }
 

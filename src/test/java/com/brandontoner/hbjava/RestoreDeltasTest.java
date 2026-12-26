@@ -850,4 +850,78 @@ class RestoreDeltasTest {
         assertArrayEquals(expected, sa.toByteArray());
         assertArrayEquals(expected, sb.toByteArray());
     }
+
+    @Test
+    void timestampedOutputStreamStampsEachLine() throws Exception {
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (RestoreDeltas.TimestampedOutputStream ts = new RestoreDeltas.TimestampedOutputStream(buf)) {
+            // the second line is multi-byte UTF-8: only the ASCII stamp is added, the line's
+            // own bytes must pass through untouched.
+            ts.write(b("hello\ncaf\u00e9\n"));
+            ts.flush();
+        }
+        String[] lines = buf.toString(StandardCharsets.UTF_8).split("\n", -1);
+        String stamp = "\\[\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\] ";
+        assertEquals(3, lines.length, "two lines + trailing empty from the final newline");
+        assertTrue(lines[0].matches(stamp + "hello"), lines[0]);
+        assertTrue(lines[1].matches(stamp + "caf\u00e9"), lines[1]);
+        assertEquals("", lines[2]);
+    }
+
+    @Test
+    void timestampedOutputStreamStampsMultiChunkLineOnce() throws Exception {
+        // printf-style writes arrive in chunks with flushes between them; the whole line must
+        // still get exactly ONE stamp, not one per chunk (regression: flush() used to force
+        // each partial chunk out with its own stamp, shredding formatted lines mid-line).
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        try (RestoreDeltas.TimestampedOutputStream ts = new RestoreDeltas.TimestampedOutputStream(buf)) {
+            ts.write(b("part1 "));
+            ts.flush();
+            ts.write(b("part2 "));
+            ts.flush();
+            ts.write(b("part3\n"));
+            ts.flush();
+            String out = buf.toString(StandardCharsets.UTF_8);
+            String[] lines = out.split("\n", -1);
+            assertEquals(2, lines.length, out);
+            assertTrue(lines[0].matches("^\\[\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\] part1 part2 part3"), lines[0]);
+            assertEquals("", lines[1]);
+        }
+    }
+
+    @Test
+    void timestampedOutputStreamCloseEmitsTrailingPartialLine() throws Exception {
+        // A partial line left in the buffer at close() is emitted (stamped, no newline added).
+        java.io.ByteArrayOutputStream buf = new java.io.ByteArrayOutputStream();
+        RestoreDeltas.TimestampedOutputStream ts = new RestoreDeltas.TimestampedOutputStream(buf);
+        ts.write(b("partial"));
+        ts.close();
+        String out = buf.toString(StandardCharsets.UTF_8);
+        assertTrue(out.matches("^\\[\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\] partial$"), out);
+        assertFalse(out.contains("\n"), "a trailing partial line must not gain a newline");
+    }
+
+    @Test
+    void mainTeesTimestampedLinesIntoLogFile(@TempDir Path tmp) throws Exception {
+        Path archive = SynthArchive.build(tmp.resolve("arc"), List.of(
+                new SynthArchive.V(Map.of(
+                        "a/keep.txt", List.of(b("SAME")),
+                        "a/chg.txt", List.of(b("V1"))))));
+        Path out = tmp.resolve("out");
+        // A successful main() run tees stdout/stderr into <out>/hbjava.log and stamps every line
+        // with [HH:mm:ss.SSS]; it returns normally (exitCode 0, no System.exit) on success.
+        RestoreDeltas.main(new String[] {"--out", out.toString(), archive.toString(), "--verbose"});
+        String log = Files.readString(out.resolve("hbjava.log"));
+        assertTrue(log.contains("total:"), "run total should be logged");
+        String stamp = "^\\[\\d{2}:\\d{2}:\\d{2}\\.\\d{3}\\] ";
+        int stamped = 0;
+        for (String line : log.split("\r?\n")) {
+            if (line.isEmpty()) {
+                continue;
+            }
+            assertTrue(line.matches(stamp + ".*"), "every log line should be stamped: " + line);
+            stamped++;
+        }
+        assertTrue(stamped > 1, "log should hold the run header plus per-version/per-file lines");
+    }
 }
