@@ -1,15 +1,16 @@
 # RESUME — where this project stands
 
-Read this first when starting a new chat. Last updated: 2026-12-23 (RestoreDeltas
+Read this first when starting a new chat. Last updated: 2026-12-26 (RestoreDeltas
 live-stat performance work **ACTIVE** — parallel prefetch + CompletableFuture refactor +
-the `--stat-threads` knob + **version-level resume** (`5019fa9`, `.hbjava-state` markers) +
-**async per-file processing** (`e7fcef3`: file tasks on the fork-join common pool, extraction
-serialized on a run-scoped lock; thread-safety prep `6040d2f`) landed, 46/46 green; next step
-is measuring the stat-vs-extract balance on a real run, then optionally making `ChunkReader`
-itself thread-safe for parallel extraction (option B). See the ACTIVE section below. Previous
-milestone: version-495 `295.mkv` NoSuchFileException
-investigation **RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file
-fully recoverable; hardening `8c56d3e`, shard fan-out fix `1f00518`).
+the `--stat-threads` knob + **version-level resume** (`5019fa9`) + **async per-file
+processing** (`e7fcef3`) all landed; **option B cache/I-O thread-safety DONE** — positional
+`FileChannel` reads (`09cd466`) + lease-based `LeaseCache` (`38f640c`), so `ChunkReader`/
+`ShardFamily` are now concurrency-safe; **timestamped log lines** (`1ff7db1`) for stall
+detection. 50/50 green. The run-scoped `extractLock` still serializes every `hb.extract` —
+deleting it (+ a parallel stress test) is the immediate next step. See the ACTIVE section
+below. Previous milestone: version-495 `295.mkv` NoSuchFileException investigation
+**RESOLVED** — zeroed tail of `Config/file_chunk5.index/340.idx.731`, file fully recoverable;
+hardening `8c56d3e`, shard fan-out fix `1f00518`).
 
 ## What this is
 
@@ -29,7 +30,7 @@ Reference material lives in the sibling repo `C:\Users\brand\IdeaProjects\hbkit`
 
 ## Status: Phase 1 core is DONE and green
 
-`./gradlew test` → 46/46 pass (19 `HyperBackupTest` + 1 `MainTest` + 26 `RestoreDeltasTest`,
+`./gradlew test` → 50/50 pass (19 `HyperBackupTest` + 1 `MainTest` + 30 `RestoreDeltasTest`,
 zero skipped). Committed through the shard fan-out fix (`ShardFamily` now walks subdirectories: families past
 4095 shards fan their overflow into `<family>/<n>/`, so the old flat scan read every chunk key
 ≥ 4096 × 8 MiB as corrupt — the user's version-515 `short chunk_index record` cluster; verified
@@ -52,7 +53,7 @@ I/O topology (confirmed 2026-12-22): `Z:` = `\\Brandon-win-nas\d`, a **network S
 on a separate machine**; extraction writes to local `E:` (Storage Space). Different
 devices ⇒ stat threads and extraction don't contend; more stat threads overlap for free.
 
-### Landed (all pushed to `origin/main`, 46/46 green after each step)
+### Landed (all pushed to `origin/main`; suite now 50/50 green)
 
 | commit | what |
 |---|---|
@@ -63,17 +64,23 @@ devices ⇒ stat threads and extraction don't contend; more stat threads overlap
 | `02efb96` | **`--stat-threads N` knob**: `Options.statThreads` (12th component; the three delegating ctors pass 0 = auto), `parseArgs` validates positive, `newLiveStatPool(int)` overrides the formula when > 0. New test pins identical dedup decisions vs the default-pool run |
 | `5019fa9` | **version-level resume**: completed version folders recorded in `<out>/.hbjava-state/v<id>.done` (folder + options fingerprint + counts, written atomically after the version's last file commits); a re-run skips versions whose marker matches the fingerprint and whose folder is still on disk, so an interrupted restore re-walks only the incomplete tail (floor = one baseline DB read). Fingerprint = archive + `--live`/`--exact-live`/`--no-self-dedup` (range flags excluded). `--force` ignores markers; dry-run neither reads nor writes them. `Result.resumedVersions` added; `SynthArchive.V` gains per-file mtime overrides. Tests 42→46 |
 | `6040d2f` | **async prep — thread-safe shared state**: `VersionAgg` counters → `AtomicInteger`/`AtomicLong`; `extractedHashes` → `ConcurrentHashMap.newKeySet()`; `resolveTargetCollision` check-then-act → atomic `putIfAbsent` claim (two concurrent case-colliding files can no longer both keep the clean name and overwrite each other). Behavior-preserving (walk still serial), 46/46 green |
-| `e7fcef3` | **async per-file processing (option A)**: each candidate becomes a `runAsync` task on the fork-join common pool — the stats + skip/extract decisions (the `Files.isRegularFile` hotspot) run in parallel, while every `hb.extract` funnels through a run-scoped `extractLock` so the shared non-thread-safe `ChunkReader` decodes on one thread only. Versions stay sequential (diff chain via `prevByShare`); the 8192-file prefetch windows are kept and `allOf().join()` bounds each window; the next window's prefetch overlaps. `IOException` wrapped in `CompletionException` per task, unwrapped at the join so `processVersion`'s contract + `run()`'s abort are unchanged. Dedup counts stay deterministic (only *which* of two identical/colliding files wins is now non-deterministic). 46/46 green |
+| `e7fcef3` | **async per-file processing (option A)**: each candidate becomes a `runAsync` task on the fork-join common pool — the stats + skip/extract decisions (the `Files.isRegularFile` hotspot) run in parallel, while every `hb.extract` funnels through a run-scoped `extractLock` so the (then) non-thread-safe `ChunkReader` decodes on one thread only. Versions stay sequential (diff chain via `prevByShare`); the 8192-file prefetch windows are kept and `allOf().join()` bounds each window; the next window's prefetch overlaps. `IOException` wrapped in `CompletionException` per task, unwrapped at the join so `processVersion`'s contract + `run()`'s abort are unchanged. Dedup counts stay deterministic (only *which* of two identical/colliding files wins is now non-deterministic). 46/46 green |
+| `09cd466` | **positional `FileChannel` reads**: `ChunkReader`/`ShardFamily` swap the seek+read `RandomAccessFile` for `FileChannel.read(buf, pos)` (4-arg `readFully` helper), so reads at different offsets are concurrent-safe — the per-bucket/per-shard seek race is gone. Behavior-identical; 46/46 green |
+| `38f640c` | **lease-based thread-safe caches**: new `LeaseCache<K, V extends Closeable>` (access-order LRU; `lease(key)` pins a resource via refcount++, eviction closes only entries whose leases drained to zero — never one in use; may run temporarily over capacity if all pinned). Routes `ChunkReader.buckets` + `ShardFamily.openCache` through it; `fileChunks`/`bucketKeyIndex` → `ConcurrentHashMap`, `fileChunk()` double-checked locking; `readChunk` split into lease-wrapper + `readChunkFrom` (the decoupled boundary); `Bucket` is `Closeable`. `extract()` is now concurrency-safe. 46/46 green |
+| `1ff7db1` | **timestamped log lines**: `TimestampedOutputStream` in the `--out` tee prepends `[HH:mm:ss.SSS]` to every line (console + `hbjava.log`), so a stalled run shows as a gap between lines. Stream-layer — one change covers all print sites; lines buffer and get one stamp when the newline arrives (printf chunks don't shred); a trailing partial line is emitted on `close()`. 4 new tests, 50/50 green |
 
 Current pipeline: `run()` → serial version loop → `processVersion()` (future) → per
 share: windowed prefetch (chained, ≤2 in flight) → **parallel `processFile()` tasks on the
-fork-join common pool** (`runAsync` + `allOf().join()` per window), with `hb.extract`
-serialized on a run-scoped `extractLock` (the shared `ChunkReader` is not thread-safe; E:
-write throughput already saturates one thread, so parallel decodes would add contention, not
-speed — the async win is hiding stat latency off the main thread). `LiveCache.state()`
-memoizes (absent results included) and is prefetched before its window runs, so `state()` is
-a pure cache-hit inside file tasks; a failed prefetch stat is simply uncached and
-`processFile`'s lazy call retries it, so a prefetch hiccup can never change a result.
+fork-join common pool** (`runAsync` + `allOf().join()` per window), with `hb.extract` still
+serialized on a run-scoped `extractLock`. That lock is no longer a correctness necessity —
+`ChunkReader`/`ShardFamily` are concurrency-safe since `09cd466`+`38f640c` (positional reads +
+lease caches) — but it stays because E: write throughput already saturates one thread, so
+parallel decodes would add contention, not speed. Deleting it (which lets the
+`identicalToLive` byte-scan's archive decode overlap the live SMB read) is the immediate next
+step. `LiveCache.state()` memoizes (absent results included) and is prefetched before its
+window runs, so `state()` is a pure cache-hit inside file tasks; a failed prefetch stat is
+simply uncached and `processFile`'s lazy call retries it, so a prefetch hiccup can never
+change a result.
 
 Parked: `git stash@{0}` = timing instrumentation (shelved when pivoting to the CF
 refactor). Pop it if per-phase timing is needed.
@@ -85,18 +92,23 @@ refactor). Pop it if per-phase timing is needed.
    Pipelining can't lower the stat floor — it only hides process time behind stats; if
    stats still dominate afterward, the lever is more parallelism, not overlap. The
    parked stash has instrumentation.
-2. **Option B — make `ChunkReader` itself thread-safe for parallel extraction (DEFERRED;
-   user: "work on B later, or use memory mapped files if thats easier").** `e7fcef3`
-   parallelizes everything *except* `hb.extract` (serialized on `extractLock` because
-   `ChunkReader` holds one shared seek+read `RandomAccessFile`, plain `HashMap`s, and an LRU
-   `LinkedHashMap` bucket cache — none thread-safe). True parallel extraction needs
-   positional `FileChannel.read(buf, pos)` instead of seek+read, concurrent maps, a safe LRU
-   — or memory-mapped files. Note it likely won't speed up the restore anyway (E: write
-   throughput is the ceiling); per-version `HyperBackup` instances don't help either (N× open
-   handles, same ceiling). The old prereqs (`VersionAgg` atomic, concurrent `extractedHashes`)
-   are already done in `6040d2f`. Tuning option if stat overlap looks shallow: the file tasks
-   currently run on `ForkJoinPool.commonPool()` (procs-1 threads, per the user's ask); a
-   dedicated larger pool would pipeline more stats concurrently.
+2. **Option B step 2 — delete the run-scoped `extractLock` + add a parallel stress test
+   (the immediate next step).** Step 1 is DONE: `ChunkReader`/`ShardFamily` are now
+   concurrency-safe — positional `FileChannel.read(buf, pos)` (`09cd466`) replaced seek+read,
+   and the new lease-based `LeaseCache` (`38f640c`) replaced the two non-thread-safe
+   access-order LRUs (a lease pins a resource so eviction can never close it mid-read;
+   `ConcurrentHashMap`s for `fileChunks`/`bucketKeyIndex`) — so `extract()` is safe to call
+   concurrently. What remains: `RestoreDeltas` still funnels every `hb.extract` through one
+   run-scoped `extractLock` (passed `processVersion` → `processFile` → `identicalToLive`),
+   which serializes the byte-scan's archive decode *and* its live SMB read under a single
+   monitor — the user's profiler flagged this hold as the dominant `selfTime`. Deleting it lets
+   those overlap. Caveat: a fresh restore likely won't speed up (E: write throughput is the
+   ceiling); the win is closing main-thread gaps on byte-scan-heavy re-runs. **Blocker:** all
+   50 tests are single-threaded and exercise none of the concurrent paths, so a parallel
+   stress test must land with the lock removal. (Memory-mapped files were the user's
+   alternative; not needed now.) Tuning lever carried over: file tasks run on
+   `ForkJoinPool.commonPool()` (procs-1 threads, per the user's ask); a dedicated larger pool
+   would pipeline more stats concurrently if stat overlap looks shallow.
 3. **Optional rigor:** a multi-window test (>8192 files). The suite's archives are all
    <8192 files, so they exercise only the single-window path; correctness is robust
    regardless (lazy `state()` retry), but the overlap bookkeeping is untested.
@@ -315,8 +327,9 @@ Run it with `./gradlew.bat restore --args="--out DIR --live homes/brandon=Z:\ ar
 | class | role |
 |---|---|
 | `HyperBackup` | facade: open, versions, shares, walk, extract; layout discovery |
-| `ChunkReader` | the read chain: virtual_file → file_chunk → chunk_index → bucket index → bucket payload; LRU bucket cache; CRC32 + MD5 verification; MD5-fallback recovery of CRC-field-damaged chunks |
-| `ShardFamily` | `<N>.idx[.gen]` shard dirs concatenated into one logical stream; 64-byte header on shard 0; records start at offset 64; gap-safe reads; walks subdirectory fan-out (shards ≥ 4096) |
+| `ChunkReader` | the read chain: virtual_file → file_chunk → chunk_index → bucket index → bucket payload; thread-safe (positional `FileChannel` reads + `LeaseCache` bucket LRU); CRC32 + MD5 verification; MD5-fallback recovery of CRC-field-damaged chunks |
+| `ShardFamily` | `<N>.idx[.gen]` shard dirs concatenated into one logical stream; 64-byte header on shard 0; records start at offset 64; gap-safe reads; walks subdirectory fan-out (shards ≥ 4096); thread-safe via `LeaseCache` |
+| `LeaseCache` | reusable thread-safe access-order LRU of `Closeable` resources; `lease(key)` pins via refcount++, eviction closes only entries whose leases drained to zero — the backbone of `ChunkReader`/`ShardFamily` concurrency safety |
 | `Codecs` | LZ4 block / zlib / stored decoding, MD5-verified; candidate order mirrors hbkit |
 | `EntryTree` | per-version `Config/@Share/<share>/<vid>.db` tree reader (`version_list`, `name_id_v2`/`pname_id_v2`); sidecar pruning; `NameDecryptor` hook for Phase 2 |
 | `Fs` | generation resolution, AppleDouble/sidecar filters, archive detection, `SHARD_SIZE` |
@@ -500,6 +513,16 @@ performance work (live-stat parallelism) is tracked in its own ACTIVE section ab
   `RestoreDeltasTest.pathLimitProblemFlagsOverlongTargets` (read lengths back from built paths —
   hand-computed segment lengths burned this test twice),
   `skipsFilesWhoseTargetPathExceedsWindowsLimits`.
+- **Stream-layer line stamping must buffer until the newline — never stamp on `flush()`.**
+  `TimestampedOutputStream` (`1ff7db1`) prepends `[HH:mm:ss.SSS]` per line. The first cut
+  emitted a stamp on every `flush()` — but `printf`/`Formatter` writes a line in chunks with
+  flushes between them, so formatted lines got shredded with one stamp per chunk. Fix: buffer
+  the line and emit `stamp + line` once when the newline arrives; `flush()` only flushes the
+  underlying sink; a trailing partial line is emitted on `close()`. Related test gotcha: the
+  Windows log uses CRLF, so a test that splits on a bare newline leaves a trailing carriage
+  return that a `.*` regex won't match — split on the CR-optional-newline pattern instead.
+  Regression: `RestoreDeltasTest.timestampedOutputStreamStampsMultiChunkLineOnce` +
+  `mainTeesTimestampedLinesIntoLogFile`.
 
 ## Format quick reference
 
